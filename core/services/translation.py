@@ -1969,6 +1969,247 @@ def _perform_llm_ocr(
     return extracted_texts
 
 
+def _run_two_step_translation(
+    config: TranslationConfig,
+    images_b64: List[str],
+    mime_types: List[str],
+    bubble_metadata: List[Dict[str, Any]],
+    total_elements: int,
+    provider: str,
+    model_name: str,
+    input_language: str,
+    output_language: str,
+    reading_direction: str,
+    full_image_b64: str,
+    full_image_mime_type: str,
+    previous_context_images: List[Dict[str, str]],
+    previous_context_image_count: int,
+    previous_context_text_count: int,
+    previous_text_section: str,
+    context_hints: str,
+    session_prompt_cache_key: str,
+    supports_per_part_res: bool,
+    ocr_texts_output: Optional[List[str]],
+    debug: bool,
+    cache_key: Optional[str] = None,
+) -> List[str]:
+    special_instructions_section = _format_special_instructions(config)
+
+    ocr_prompt = f"""
+## CONTEXT
+You have been provided with {total_elements} individual text images from a manga page.
+
+## TASK
+Apply your OCR transcription rules to each image provided.{special_instructions_section}
+"""  # noqa
+
+    log_message("Starting OCR step", verbose=debug)
+
+    if config.ocr_method == "manga-ocr":
+        extracted_texts = _perform_manga_ocr(
+            images_b64,
+            bubble_metadata,
+            debug,
+        )
+    elif config.ocr_method == "paddleocr-vl-1.6":
+        extracted_texts = _perform_paddle_ocr_vl(
+            images_b64,
+            bubble_metadata,
+            debug,
+        )
+    else:
+        extracted_texts = _perform_llm_ocr(
+            config,
+            images_b64,
+            mime_types,
+            ocr_prompt,
+            provider,
+            input_language,
+            reading_direction,
+            debug,
+            prompt_cache_key=session_prompt_cache_key,
+        )
+
+    log_message("Starting translation step", verbose=debug)
+
+    formatted_texts = []
+    ocr_failed_indices = set()
+    for i, text in enumerate(extracted_texts):
+        if f"[{provider}-OCR:" in text or text == "[OCR FAILED]":
+            formatted_texts.append("[OCR FAILED]")
+            ocr_failed_indices.add(i)
+        else:
+            formatted_texts.append(text)
+
+    ocr_input_section = """
+## INPUT DATA
+"""
+    for i, text in enumerate(formatted_texts):
+        ocr_input_section += f"{i + 1}: {text}\n"
+
+    full_page_context = (
+        "A full-page image is also provided for visual and narrative context."
+        if (
+            config.ocr_method not in ("manga-ocr", "paddleocr-vl-1.6")
+            and config.send_full_page_context
+            and full_image_b64
+        )
+        else ""
+    )
+    previous_page_context = _format_previous_context_prompt_note(
+        previous_context_image_count,
+        previous_context_text_count,
+        (
+            "current full page first (when present), then previous "
+            "source pages oldest-to-newest"
+        ),
+    )
+
+    special_instructions_section = _format_special_instructions(config)
+
+    translation_prompt = f"""
+## CONTEXT
+You have been provided with a list of {total_elements} transcribed text segments from a manga page. {full_page_context}{previous_page_context}
+{context_hints}
+{previous_text_section}
+{ocr_input_section}
+
+## TASK
+Apply your translation and styling rules to the text in the `## INPUT DATA` section. 
+The target language is {output_language}. Use the appropriate translation approach for each text type.{special_instructions_section}
+"""  # noqa
+
+    translation_parts = []
+    if (
+        config.ocr_method not in ("manga-ocr", "paddleocr-vl-1.6")
+        and config.send_full_page_context
+        and full_image_b64
+    ):
+        context_part = {
+            "inline_data": {
+                "mime_type": full_image_mime_type,
+                "data": full_image_b64,
+            }
+        }
+        if supports_per_part_res:
+            context_part = _add_media_resolution_to_part(
+                context_part, config.media_resolution_context
+            )
+        translation_parts.append(context_part)
+
+    for image in previous_context_images:
+        previous_part = {
+            "inline_data": {
+                "mime_type": image.get("mime_type", "image/jpeg"),
+                "data": image.get("data", ""),
+            }
+        }
+        if supports_per_part_res:
+            previous_part = _add_media_resolution_to_part(
+                previous_part, config.media_resolution_context
+            )
+        translation_parts.append(previous_part)
+
+    use_rosetta = is_rosetta_model(model_name)
+    use_hy_mt2 = is_hy_mt2_model(model_name)
+    if use_rosetta:
+        log_message(
+            "YanoljaNEXT Rosetta model detected — using Rosetta prompt format",
+            always_print=True,
+        )
+        translation_system = _build_rosetta_instruction(
+            output_language,
+            _get_effective_special_instructions(output_language, config.special_instructions),
+        )
+        translation_prompt = _build_rosetta_source_prompt(formatted_texts)
+        translation_parts = []  # text-only model, no image parts
+    elif use_hy_mt2:
+        log_message(
+            "Hy-MT2 model detected — using Hy-MT2 prompt format",
+            always_print=True,
+        )
+        translation_system = None
+        translation_prompt = _build_hy_mt2_prompt(
+            output_language,
+            formatted_texts,
+            config.special_instructions,
+        )
+        translation_parts = []
+    else:
+        translation_system = _build_system_prompt_translation(
+            output_language,
+            mode="two-step",
+            reading_direction=reading_direction,
+            full_page_context=(
+                config.send_full_page_context and bool(full_image_b64)
+            ),
+            previous_context_image_count=previous_context_image_count,
+            previous_context_text_count=previous_context_text_count,
+        )
+    try:
+        translation_response_text = _call_llm_endpoint(
+            config,
+            translation_parts,
+            translation_prompt,
+            debug,
+            system_prompt=translation_system,
+            prompt_cache_key=session_prompt_cache_key,
+        )
+    except Exception as _trans_err:
+        if ocr_texts_output is not None:
+            ocr_texts_output.extend(extracted_texts)
+        raise
+    if use_rosetta or use_hy_mt2:
+        final_translations = _parse_rosetta_response(
+            translation_response_text,
+            total_elements,
+            provider + "-Translate",
+            debug,
+        )
+    else:
+        final_translations = _parse_llm_response_unified(
+            translation_response_text,
+            total_elements,
+            provider + "-Translate",
+            debug,
+        )
+
+    if final_translations is None:
+        log_message("Translation API call failed", always_print=True)
+        combined_results = []
+        for i in range(total_elements):
+            if i in ocr_failed_indices:
+                combined_results.append(f"[{provider}: OCR Failed]")
+            else:
+                combined_results.append(f"[{provider}: Translation failed]")
+        if ocr_texts_output is not None:
+            ocr_texts_output.extend(extracted_texts)
+        return combined_results
+
+    combined_results = []
+    for i in range(total_elements):
+        if i in ocr_failed_indices:
+            if final_translations[i] == "[OCR FAILED]":
+                combined_results.append("[OCR FAILED]")
+            else:
+                log_message(
+                    f"Element {i + 1}: LLM ignored OCR failure instruction",
+                    verbose=debug,
+                )
+                combined_results.append("[OCR FAILED]")
+        else:
+            combined_results.append(final_translations[i])
+
+    if cache_key:
+        cache = get_cache()
+        cache.set_translation(
+            cache_key, combined_results, ocr_texts=extracted_texts
+        )
+    if ocr_texts_output is not None:
+        ocr_texts_output.extend(extracted_texts)
+    return combined_results
+
+
 def call_translation_api_batch(
     config: TranslationConfig,
     images_b64: List[str],
@@ -2124,221 +2365,30 @@ def call_translation_api_batch(
 
     try:
         if translation_mode == "two-step":
-            special_instructions_section = _format_special_instructions(config)
-
-            ocr_prompt = f"""
-## CONTEXT
-You have been provided with {total_elements} individual text images from a manga page.
-
-## TASK
-Apply your OCR transcription rules to each image provided.{special_instructions_section}
-"""  # noqa
-
-            log_message("Starting OCR step", verbose=debug)
-
-            if config.ocr_method == "manga-ocr":
-                extracted_texts = _perform_manga_ocr(
-                    images_b64,
-                    bubble_metadata,
-                    debug,
-                )
-            elif config.ocr_method == "paddleocr-vl-1.6":
-                extracted_texts = _perform_paddle_ocr_vl(
-                    images_b64,
-                    bubble_metadata,
-                    debug,
-                )
-            else:
-                extracted_texts = _perform_llm_ocr(
-                    config,
-                    images_b64,
-                    mime_types,
-                    ocr_prompt,
-                    provider,
-                    input_language,
-                    reading_direction,
-                    debug,
-                    prompt_cache_key=session_prompt_cache_key,
-                )
-
-            log_message("Starting translation step", verbose=debug)
-
-            formatted_texts = []
-            ocr_failed_indices = set()
-            for i, text in enumerate(extracted_texts):
-                if f"[{provider}-OCR:" in text or text == "[OCR FAILED]":
-                    formatted_texts.append("[OCR FAILED]")
-                    ocr_failed_indices.add(i)
-                else:
-                    formatted_texts.append(text)
-
-            ocr_input_section = """
-## INPUT DATA
-"""
-            for i, text in enumerate(formatted_texts):
-                ocr_input_section += f"{i + 1}: {text}\n"
-
-            full_page_context = (
-                "A full-page image is also provided for visual and narrative context."
-                if (
-                    config.ocr_method not in ("manga-ocr", "paddleocr-vl-1.6")
-                    and config.send_full_page_context
-                    and full_image_b64
-                )
-                else ""
+            return _run_two_step_translation(
+                config=config,
+                images_b64=images_b64,
+                mime_types=mime_types,
+                bubble_metadata=bubble_metadata,
+                total_elements=total_elements,
+                provider=provider,
+                model_name=model_name,
+                input_language=input_language,
+                output_language=output_language,
+                reading_direction=reading_direction,
+                full_image_b64=full_image_b64,
+                full_image_mime_type=full_image_mime_type,
+                previous_context_images=previous_context_images,
+                previous_context_image_count=previous_context_image_count,
+                previous_context_text_count=previous_context_text_count,
+                previous_text_section=previous_text_section,
+                context_hints=context_hints,
+                session_prompt_cache_key=session_prompt_cache_key,
+                supports_per_part_res=supports_per_part_res,
+                ocr_texts_output=ocr_texts_output,
+                debug=debug,
+                cache_key=cache_key,
             )
-            previous_page_context = _format_previous_context_prompt_note(
-                previous_context_image_count,
-                previous_context_text_count,
-                (
-                    "current full page first (when present), then previous "
-                    "source pages oldest-to-newest"
-                ),
-            )
-
-            special_instructions_section = _format_special_instructions(config)
-
-            translation_prompt = f"""
-## CONTEXT
-You have been provided with a list of {total_elements} transcribed text segments from a manga page. {full_page_context}{previous_page_context}
-{context_hints}
-{previous_text_section}
-{ocr_input_section}
-
-## TASK
-Apply your translation and styling rules to the text in the `## INPUT DATA` section. 
-The target language is {output_language}. Use the appropriate translation approach for each text type.{special_instructions_section}
-"""  # noqa
-
-            translation_parts = []
-            if (
-                config.ocr_method not in ("manga-ocr", "paddleocr-vl-1.6")
-                and config.send_full_page_context
-                and full_image_b64
-            ):
-                context_part = {
-                    "inline_data": {
-                        "mime_type": full_image_mime_type,
-                        "data": full_image_b64,
-                    }
-                }
-                if supports_per_part_res:
-                    context_part = _add_media_resolution_to_part(
-                        context_part, config.media_resolution_context
-                    )
-                translation_parts.append(context_part)
-
-            for image in previous_context_images:
-                previous_part = {
-                    "inline_data": {
-                        "mime_type": image.get("mime_type", "image/jpeg"),
-                        "data": image.get("data", ""),
-                    }
-                }
-                if supports_per_part_res:
-                    previous_part = _add_media_resolution_to_part(
-                        previous_part, config.media_resolution_context
-                    )
-                translation_parts.append(previous_part)
-
-            use_rosetta = is_rosetta_model(model_name)
-            use_hy_mt2 = is_hy_mt2_model(model_name)
-            if use_rosetta:
-                log_message(
-                    "YanoljaNEXT Rosetta model detected — using Rosetta prompt format",
-                    always_print=True,
-                )
-                translation_system = _build_rosetta_instruction(
-                    output_language,
-                    _get_effective_special_instructions(output_language, config.special_instructions),
-                )
-                translation_prompt = _build_rosetta_source_prompt(formatted_texts)
-                translation_parts = []  # text-only model, no image parts
-            elif use_hy_mt2:
-                log_message(
-                    "Hy-MT2 model detected — using Hy-MT2 prompt format",
-                    always_print=True,
-                )
-                translation_system = None
-                translation_prompt = _build_hy_mt2_prompt(
-                    output_language,
-                    formatted_texts,
-                    config.special_instructions,
-                )
-                translation_parts = []
-            else:
-                translation_system = _build_system_prompt_translation(
-                    output_language,
-                    mode="two-step",
-                    reading_direction=reading_direction,
-                    full_page_context=(
-                        config.send_full_page_context and bool(full_image_b64)
-                    ),
-                    previous_context_image_count=previous_context_image_count,
-                    previous_context_text_count=previous_context_text_count,
-                )
-            try:
-                translation_response_text = _call_llm_endpoint(
-                    config,
-                    translation_parts,
-                    translation_prompt,
-                    debug,
-                    system_prompt=translation_system,
-                    prompt_cache_key=session_prompt_cache_key,
-                )
-            except Exception as _trans_err:
-                # OCR already succeeded — propagate those texts before re-raising
-                # so callers (e.g. Manual TXT template builder) still have the originals.
-                if ocr_texts_output is not None:
-                    ocr_texts_output.extend(extracted_texts)
-                raise
-            if use_rosetta or use_hy_mt2:
-                final_translations = _parse_rosetta_response(
-                    translation_response_text,
-                    total_elements,
-                    provider + "-Translate",
-                    debug,
-                )
-            else:
-                final_translations = _parse_llm_response_unified(
-                    translation_response_text,
-                    total_elements,
-                    provider + "-Translate",
-                    debug,
-                )
-
-            if final_translations is None:
-                log_message("Translation API call failed", always_print=True)
-                combined_results = []
-                for i in range(total_elements):
-                    if i in ocr_failed_indices:
-                        combined_results.append(f"[{provider}: OCR Failed]")
-                    else:
-                        combined_results.append(f"[{provider}: Translation failed]")
-                if ocr_texts_output is not None:
-                    ocr_texts_output.extend(extracted_texts)
-                return combined_results
-
-            combined_results = []
-            for i in range(total_elements):
-                if i in ocr_failed_indices:
-                    if final_translations[i] == "[OCR FAILED]":
-                        combined_results.append("[OCR FAILED]")
-                    else:
-                        log_message(
-                            f"Element {i + 1}: LLM ignored OCR failure instruction",
-                            verbose=debug,
-                        )
-                        combined_results.append("[OCR FAILED]")
-                else:
-                    combined_results.append(final_translations[i])
-
-            cache.set_translation(
-                cache_key, combined_results, ocr_texts=extracted_texts
-            )
-            if ocr_texts_output is not None:
-                ocr_texts_output.extend(extracted_texts)
-            return combined_results
 
         elif translation_mode == "one-step":
             log_message("Starting one-step translation", verbose=debug)
@@ -2380,19 +2430,66 @@ For each image, you must perform two steps:
                 previous_context_image_count=previous_context_image_count,
                 previous_context_text_count=previous_context_text_count,
             )
-            response_text = _call_llm_endpoint(
-                config,
-                base_parts,
-                one_step_prompt,
-                debug,
-                system_prompt=one_step_system,
-                prompt_cache_key=session_prompt_cache_key,
-            )
 
-            # Parse one-step format ("Original || Translated")
-            raw_lines = _parse_llm_response_unified(
-                response_text, total_elements, provider, debug
-            )
+            one_step_failed = False
+            raw_lines = None
+            try:
+                response_text = _call_llm_endpoint(
+                    config,
+                    base_parts,
+                    one_step_prompt,
+                    debug,
+                    system_prompt=one_step_system,
+                    prompt_cache_key=session_prompt_cache_key,
+                )
+
+                # Parse one-step format ("Original || Translated")
+                raw_lines = _parse_llm_response_unified(
+                    response_text, total_elements, provider, debug
+                )
+                if not raw_lines or len(raw_lines) < total_elements or any(
+                    f"[{provider}: Missing item" in l
+                    or f"[{provider}: OCR Failed" in l
+                    or f"[{provider}: Translation failed" in l
+                    for l in raw_lines
+                ):
+                    one_step_failed = True
+            except Exception as e:
+                log_message(
+                    f"One-step translation encountered error ({e}); falling back to two-step mode for this page",
+                    always_print=True,
+                )
+                one_step_failed = True
+
+            if one_step_failed:
+                log_message(
+                    "One-step translation failed or returned incomplete response; automatically falling back to two-step mode for this page",
+                    always_print=True,
+                )
+                return _run_two_step_translation(
+                    config=config,
+                    images_b64=images_b64,
+                    mime_types=mime_types,
+                    bubble_metadata=bubble_metadata,
+                    total_elements=total_elements,
+                    provider=provider,
+                    model_name=model_name,
+                    input_language=input_language,
+                    output_language=output_language,
+                    reading_direction=reading_direction,
+                    full_image_b64=full_image_b64,
+                    full_image_mime_type=full_image_mime_type,
+                    previous_context_images=previous_context_images,
+                    previous_context_image_count=previous_context_image_count,
+                    previous_context_text_count=previous_context_text_count,
+                    previous_text_section=previous_text_section,
+                    context_hints=context_hints,
+                    session_prompt_cache_key=session_prompt_cache_key,
+                    supports_per_part_res=supports_per_part_res,
+                    ocr_texts_output=ocr_texts_output,
+                    debug=debug,
+                    cache_key=cache_key,
+                )
 
             translations = []
             ocr_texts = []

@@ -319,7 +319,7 @@ python main.py --help
 
 Offload speech bubble & outside-text inpainting to a free **Google Colab Tesla T4 GPU** or Kaggle environment without requiring a dedicated local GPU.
 
-### ✨ Highlights
+###  Highlights
 - **Multi-Colab Cluster & Failover Load Balancing**: Connect 2 or more Colab instances in parallel (comma or newline-separated URLs in Web UI) for 2x–3x inpainting throughput. Features automatic dead-server detection (`_SESSION_DEAD_SERVERS`), instant failover, and round-robin request dispatch.
 - **Tailscale P2P VPN with Permanent Static IP**: Direct WireGuard peer-to-peer networking (`http://100.x.y.z:8000`) for zero-latency communication and unlimited bandwidth. Node state is persisted to Google Drive (`MyDrive/.tailscale/{hostname}.state`), guaranteeing a fixed IP address across Colab restarts.
 - **High-Performance Single Worker**: Dedicated pipeline running at full GPU memory bus bandwidth (~18–20s per inpaint pass on Tesla T4).
@@ -329,14 +329,14 @@ Offload speech bubble & outside-text inpainting to a free **Google Colab Tesla T
 - **Auto Warmup**: Primes CUDA kernels and allocators at server startup so the very first inpaint runs at peak speed.
 - **Zero-Config Cloudflare Tunnel**: Alternative tunnel mode generating a quick public URL (`https://xxxx.trycloudflare.com`) without port forwarding.
 
-### 📥 Precomputed Embeddings Download
+###  Precomputed Embeddings Download
 Download the precomputed `.pt` embeddings directly into Google Drive (`MyDrive/`) or upload to Colab:
 - **FLUX.2 Klein 4B**: [flux4b_manga_embeds.pt](https://drive.google.com/file/d/14LTQz8OtJBZiKP1MWIPmMjj5CAsb3Xxp/view?usp=drive_link) (~7.8 MB)
 - **FLUX.2 Klein 9B**: [flux9b_manga_embeds.pt](https://drive.google.com/file/d/1XdiNH4daPo0B5ECux32-OpnKWzUBN0v8/view?usp=drive_link) (~12.5 MB)
 
 *(For details and local extraction scripts, see [FLUX_EMBEDDINGS.md](docs/FLUX_EMBEDDINGS.md)).*
 
-### 🚀 Usage Instructions
+###  Usage Instructions
 1. Open [`colab_inpainting_server.ipynb`](colab_inpainting_server.ipynb) on Google Colab and select **Runtime -> Change runtime type -> T4 GPU**.
 2. Configure your connection mode in the notebook:
    - **Tailscale P2P (Recommended)**: Set `USE_TAILSCALE = True`, paste your `TAILSCALE_AUTHKEY`, and mount Google Drive (`SAVE_STATE_TO_DRIVE = True`). Your Colab node will permanently retain its fixed Tailscale IP (e.g. `http://100.x.y.z:8000`).

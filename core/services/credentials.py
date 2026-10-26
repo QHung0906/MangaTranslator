@@ -27,9 +27,13 @@ if sys.platform == "win32":
             ("UserName", wintypes.LPWSTR),
         ]
 
+    import zlib
+
     def _cred_write(target_name: str, payload_str: str) -> bool:
         try:
-            data_bytes = payload_str.encode("utf-16-le")
+            raw_bytes = payload_str.encode("utf-8")
+            compressed = zlib.compress(raw_bytes, level=9)
+            data_bytes = b"MTZ1:" + compressed
             cred = CREDENTIAL()
             cred.Flags = 0
             cred.Type = 1
@@ -52,9 +56,13 @@ if sys.platform == "win32":
                 blob = ctypes.string_at(
                     pcred.contents.CredentialBlob, pcred.contents.CredentialBlobSize
                 )
-                val = blob.decode("utf-16-le")
                 ctypes.windll.advapi32.CredFree(pcred)
-                return val
+                if blob.startswith(b"MTZ1:"):
+                    return zlib.decompress(blob[5:]).decode("utf-8")
+                try:
+                    return blob.decode("utf-16-le")
+                except Exception:
+                    return blob.decode("utf-8", errors="ignore")
         except Exception:
             pass
         return ""
