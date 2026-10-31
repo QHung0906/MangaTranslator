@@ -1,6 +1,7 @@
 import math
 from typing import Optional, Tuple
 
+import cv2
 import numpy as np
 import skia
 from PIL import Image
@@ -51,6 +52,9 @@ def _should_try_auto_vertical_text(
     if not plain_text or is_rtl_script(plain_text):
         return False
 
+    if "-" in plain_text:
+        return False
+
     non_space_chars = sum(1 for ch in plain_text if not ch.isspace())
     word_count = len(plain_text.split())
     return (
@@ -79,6 +83,59 @@ def _auto_vertical_layout_is_better(
         and horizontal_fill <= AUTO_VERTICAL_MAX_HORIZONTAL_FILL
         and vertical_fill >= horizontal_fill + AUTO_VERTICAL_MIN_FILL_GAIN
     )
+def _is_complex_or_occluded_mask(mask: Optional[np.ndarray], bbox: Tuple[int, int, int, int]) -> bool:
+    """Check if the mask has internal holes, hair occlusions, or is non-convex."""
+    if mask is None:
+        return False
+    x1, y1, x2, y2 = [int(round(v)) for v in bbox]
+    h, w = mask.shape[:2]
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(w, x2), min(h, y2)
+    if x2 <= x1 or y2 <= y1:
+        return False
+
+    submask = mask[y1:y2, x1:x2]
+    if submask.ndim == 3:
+        submask = submask[:, :, 0]
+
+    bin_sub = (submask > 0).astype(np.uint8) * 255
+    total_px = bin_sub.size
+    white_px = int(np.count_nonzero(bin_sub))
+    if white_px == 0:
+        return False
+
+    # If it's a solid rectangle (e.g. RT-DETR default mask) -> simple!
+    if white_px / total_px > 0.95:
+        return False
+
+    # Check for internal holes using contour hierarchy
+    cnts, hier = cv2.findContours(bin_sub, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return False
+
+    if hier is not None and len(hier) > 0:
+        for entry in hier[0]:
+            if entry[2] != -1:  # has internal hole
+                return True
+
+    # Check solidity of the largest contour
+    largest_cnt = max(cnts, key=cv2.contourArea)
+    area = cv2.contourArea(largest_cnt)
+    hull = cv2.convexHull(largest_cnt)
+    hull_area = cv2.contourArea(hull)
+    if hull_area > 0:
+        solidity = area / hull_area
+        if solidity < 0.82:
+            return True
+
+    # Check if shape is tapered/diamond (fill ratio of bbox is significantly low)
+    # A pure rhombus has theoretical area = 0.50 * bbox_area; realistic manga diamonds
+    # with rounded corners or borders have fill ratio between 0.50 and 0.68.
+    bbox_area = float((x2 - x1) * (y2 - y1))
+    if bbox_area > 0 and (white_px / bbox_area) < 0.68:
+        return True
+
+    return False
 
 
 def render_text_skia(
@@ -98,6 +155,8 @@ def render_text_skia(
     text_background_color: Optional[Tuple[int, int, int]] = None,
     layout_only: bool = False,
     fallback_padding_pixels: Optional[float] = None,
+    is_transparent: bool = False,
+    conjoined_neighbor_bboxes: Optional[list] = None,
 ) -> Image.Image:
     """
     Fits and renders text within a bounding box using Skia and HarfBuzz.
@@ -160,15 +219,26 @@ def render_text_skia(
     safe_area_result = None
     safe_area_fallback_logged = False
     mask_for_layout = cleaned_mask
-    if cleaned_mask is not None:
+
+    # Adaptive Layout Strategy:
+    # 1. Complex/occluded bubbles (hair/collars/irregular) or transparent text use centroid expansion + hole healing.
+    # 2. Simple solid convex bubbles use standard symmetric padded bbox to guarantee natural, centered, full text.
+    should_run_centroid_expansion = (
+        cleaned_mask is not None
+        and (is_transparent or _is_complex_or_occluded_mask(cleaned_mask, bbox))
+    )
+
+    if should_run_centroid_expansion:
         try:
             if rotation_deg and abs(rotation_deg) > 0.01:
                 mask_for_layout = unrotate_mask(cleaned_mask, rotation_deg)
             safe_area_result = calculate_centroid_expansion_box(
-                mask_for_layout, padding_pixels=config.padding_pixels, verbose=verbose
+                mask_for_layout,
+                padding_pixels=config.padding_pixels,
+                verbose=verbose,
+                heal_holes=True,
             )
         except ImageProcessingError:
-            # Safe area calculation failed, will use fallback below
             safe_area_result = None
             if raise_on_safe_error:
                 raise
@@ -188,22 +258,46 @@ def render_text_skia(
         target_center_y = box_y + box_h / 2.0
         log_message("Using centroid-based safe area calculation", verbose=verbose)
     else:
-        # Fallback to padded bbox
-        if not safe_area_fallback_logged:
+        # Standard padded bbox method for simple non-occluded bubbles
+        if should_run_centroid_expansion and not safe_area_fallback_logged:
             log_message(
                 "Safe area calculation failed, falling back to padded bbox method",
                 verbose=verbose,
             )
-        if fallback_padding_pixels is not None:
-            max_render_width = bubble_width - 2 * fallback_padding_pixels
-            max_render_height = bubble_height - 2 * fallback_padding_pixels
-        else:
-            max_render_width = bubble_width * (1 - 2 * FALLBACK_PADDING_RATIO)
-            max_render_height = bubble_height * (1 - 2 * FALLBACK_PADDING_RATIO)
 
-        if max_render_width <= 0 or max_render_height <= 0:
-            max_render_width = max(1.0, float(bubble_width))
-            max_render_height = max(1.0, float(bubble_height))
+        eff_width = float(bubble_width)
+        eff_height = float(bubble_height)
+        if rotation_deg and 2.0 < abs(rotation_deg) < 40.0:
+            rad = math.radians(abs(rotation_deg))
+            denom = math.cos(2.0 * rad)
+            if denom > 0.15:
+                w_candidate = (eff_width * math.cos(rad) - eff_height * math.sin(rad)) / denom
+                h_candidate = (eff_height * math.cos(rad) - eff_width * math.sin(rad)) / denom
+                if w_candidate > 15.0 and h_candidate > 15.0:
+                    eff_width = min(eff_width, w_candidate)
+                    eff_height = min(eff_height, h_candidate)
+
+        base_pad = (
+            float(config.padding_pixels)
+            if config.padding_pixels is not None and config.padding_pixels > 0
+            else (eff_width * FALLBACK_PADDING_RATIO)
+        )
+        pad_x = max(base_pad, eff_width * 0.08)
+        aspect_ratio = eff_height / max(1.0, eff_width)
+        if aspect_ratio >= 1.3:
+            pad_y = max(base_pad, eff_height * 0.11)
+        elif aspect_ratio <= 0.77:
+            pad_y = max(base_pad, eff_height * 0.08)
+            pad_x = max(pad_x, eff_width * 0.11)
+        else:
+            pad_y = max(base_pad, eff_height * 0.08)
+
+        if fallback_padding_pixels is not None:
+            max_render_width = eff_width - 2 * fallback_padding_pixels
+            max_render_height = eff_height - 2 * fallback_padding_pixels
+        else:
+            max_render_width = eff_width - 2 * pad_x
+            max_render_height = eff_height - 2 * pad_y
 
         target_center_x = x1 + bubble_width / 2.0
         target_center_y = y1 + bubble_height / 2.0
@@ -261,6 +355,8 @@ def render_text_skia(
         )
         min_font = config.min_font_size
         max_font = config.max_font_size
+        if conjoined_neighbor_bboxes and not any(ch in layout_text for ch in ("!", "！")):
+            max_font = max(min_font, min(max_font, 26))
         if use_vertical_stack and config.vertical_font_size_mult != 1.0:
             min_font = max(1, int(round(min_font * config.vertical_font_size_mult)))
             max_font = max(1, int(round(max_font * config.vertical_font_size_mult)))

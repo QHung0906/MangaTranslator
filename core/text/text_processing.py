@@ -503,6 +503,23 @@ def try_hyphenate_word(
 
     leading_punc, core_word, trailing_punc = match.groups()
 
+    # Try splitting at existing hyphens first (e.g. "N-nhưng", "Nh-nhưng" stutter words)
+    if "-" in core_word:
+        hyphen_positions = [i for i, ch in enumerate(core_word) if ch == "-"]
+        mid = len(core_word) // 2
+        hyphen_positions.sort(key=lambda i: abs(i - mid))
+        for pos in hyphen_positions:
+            if pos <= 0 or pos >= len(core_word) - 1:
+                continue
+            left_part = core_word[: pos + 1]
+            right_part = core_word[pos + 1 :]
+
+            final_left_part = leading_punc + left_part
+            final_right_part = right_part + trailing_punc
+
+            if width_test_func(final_left_part) and width_test_func(final_right_part):
+                return [final_left_part, final_right_part]
+
     if len(core_word) < min_word_length:
         return None
 

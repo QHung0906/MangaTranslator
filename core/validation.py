@@ -176,6 +176,8 @@ def clamp_settings(settings: Any) -> Any:
     for key, paths in _CONFIG_ATTR_PATHS.items():
         if not hasattr(settings, "__dict__"):
             break
+        if key not in SETTING_CONSTRAINTS:
+            continue
         min_val, max_val = SETTING_CONSTRAINTS[key]
         for path in paths:
             target = settings
@@ -202,6 +204,8 @@ def autodetect_yolo_model_path(
     validate file existence here. This function previously scanned for any .pt
     file, but now returns a deterministic path to align with auto-downloading.
     """
+    if bubble_detector_model == "rtdetr":
+        return models_dir / "rtdetr" / "comic-text-and-bubble-detector"
     yolo_dir = models_dir / "yolo"
     if bubble_detector_model == "yolo_2":
         return yolo_dir / "manga109-segmentation-bubble.pt"

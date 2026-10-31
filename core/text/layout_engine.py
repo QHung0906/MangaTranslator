@@ -451,7 +451,7 @@ def check_fit(
                 else:
                     core_word_length = len(core_text)
 
-                if core_word_length > hyphenation_min_word_length:
+                if core_word_length > hyphenation_min_word_length or ("-" in core_text and len(core_text) >= 3):
                     word_width = calculate_styled_line_width(
                         token_text, font_size, loaded_hb_faces, features_to_enable
                     )
