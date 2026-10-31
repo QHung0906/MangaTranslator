@@ -1049,7 +1049,8 @@ def _call_llm_endpoint(
         
         # Mask the key for logs to protect user privacy
         masked_key = (api_key[:4] + "..." + api_key[-4:]) if len(api_key) > 8 else "..."
-        log_message(f"[{provider}] Trying API key index {idx} ({masked_key})...", always_print=True)
+        if attempt > 0 or debug:
+            log_message(f"[{provider}] Trying API key index {idx} ({masked_key})...", always_print=True)
 
         try:
             if provider == "Google":
@@ -1358,7 +1359,7 @@ def _parse_llm_response_unified(
             f"Parsing {provider} unified response: {len(response_text)} chars",
             verbose=debug,
         )
-        log_message(f"Raw response:\n---\n{response_text}\n---", always_print=True)
+        log_message(f"Raw response:\n---\n{response_text}\n---", verbose=debug)
 
         # Pattern matches "1: text" or "1. text" or "1 text" etc.
         pattern = re.compile(
@@ -1430,6 +1431,7 @@ def _prepare_images_for_ocr(
 def _format_ocr_results(
     extracted_texts: List[str],
     bubble_metadata: List[Dict[str, Any]],
+    verbose: bool = False,
 ) -> None:
     """Format and log OCR results.
 
@@ -1451,7 +1453,7 @@ def _format_ocr_results(
     if log_lines:
         log_message(
             f"Raw OCR output:\n---\n{chr(10).join(log_lines)}\n---",
-            always_print=True,
+            verbose=verbose,
         )
 
 
@@ -1682,7 +1684,7 @@ def _parse_rosetta_response(
     if response_text == "":
         raise TranslationError(f"{provider}: Empty response")
 
-    log_message(f"Raw response:\n---\n{response_text}\n---", always_print=True)
+    log_message(f"Raw response:\n---\n{response_text}\n---", verbose=debug)
 
     # Strip markdown code fences if present
     cleaned = response_text.strip()
@@ -1803,7 +1805,7 @@ def _perform_manga_ocr(
 
     extracted_texts = formatted_texts
 
-    _format_ocr_results(extracted_texts, bubble_metadata)
+    _format_ocr_results(extracted_texts, bubble_metadata, verbose=debug)
 
     if len(extracted_texts) != total_elements:
         msg = (
@@ -1874,7 +1876,7 @@ def _perform_paddle_ocr_vl(
 
     extracted_texts = formatted_texts
 
-    _format_ocr_results(extracted_texts, bubble_metadata)
+    _format_ocr_results(extracted_texts, bubble_metadata, verbose=debug)
 
     if len(extracted_texts) != total_elements:
         msg = (
@@ -2593,22 +2595,22 @@ def prepare_bubble_images_for_translation(
     if upscale_method == "model":
         log_message(
             f"Upscaling {len(bubble_data)} bubble images with 2x-AnimeSharpV4_RCAN",
-            always_print=True,
+            verbose=verbose,
         )
     elif upscale_method == "model_lite":
         log_message(
             f"Upscaling {len(bubble_data)} bubble images with 2x-AnimeSharpV4_Fast_RCAN_PU (Lite)",
-            always_print=True,
+            verbose=verbose,
         )
     elif upscale_method == "lanczos":
         log_message(
             f"Upscaling {len(bubble_data)} bubble images with LANCZOS",
-            always_print=True,
+            verbose=verbose,
         )
     else:
         log_message(
             f"Processing {len(bubble_data)} bubble images without upscaling",
-            always_print=True,
+            verbose=verbose,
         )
 
     img_h, img_w = original_cv_image.shape[:2]

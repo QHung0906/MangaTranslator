@@ -964,6 +964,10 @@ def translate_and_render(
 
     final_image_to_save = pil_image_processed
 
+    _manual_txt_done = False
+    _manual_txt_map = {}
+    _skipped_bboxes = set()
+
     if not bubble_data and not outside_text_data:
         log_message("No speech bubbles or outside text detected", always_print=True)
     else:
@@ -1183,12 +1187,12 @@ def translate_and_render(
             if bubble_upscale_method != "none":
                 log_message(
                     f"Upscaled {len(bubble_data)} bubble images for translation",
-                    always_print=True,
+                    verbose=verbose,
                 )
             else:
                 log_message(
                     f"Prepared {len(bubble_data)} bubble images for translation",
-                    always_print=True,
+                    verbose=verbose,
                 )
             valid_bubble_data = [b for b in bubble_data if b.get("image_b64")]
             if not valid_bubble_data and not outside_text_data:
@@ -1265,7 +1269,7 @@ def translate_and_render(
                         if debug_panels:
                             log_message(
                                 f"Detected {len(debug_panels)} panels",
-                                always_print=True,
+                                verbose=verbose,
                             )
                         else:
                             log_message(
@@ -1296,7 +1300,7 @@ def translate_and_render(
                         if panels:
                             log_message(
                                 f"Detected {len(panels)} panels for sorting",
-                                always_print=True,
+                                verbose=verbose,
                             )
                         else:
                             log_message(
@@ -1438,8 +1442,9 @@ def translate_and_render(
                     context_suffix = (
                         f" ({', '.join(context_parts)})" if context_parts else ""
                     )
+                    _img_name = Path(image_path).name
                     log_message(
-                        f"Translating {len(bubble_images_b64)} bubbles: "
+                        f"[{_img_name}] Translating {len(bubble_images_b64)} bubbles: "
                         f"{config.translation.input_language} → {config.translation.output_language}"
                         f"{context_suffix}",
                         always_print=True,
@@ -1501,7 +1506,7 @@ def translate_and_render(
                         # ── Lần 1: Gọi Google API, lưu file TXT và Meta JSON rồi dừng ──
                         log_message(
                             f"[Manual TXT] No TXT file found. Running Google API for reference translations...",
-                            always_print=True,
+                            verbose=verbose,
                         )
                         _api_ocr_texts: List[str] = []
                         _api_translations: List[str] = []
@@ -1533,7 +1538,6 @@ def translate_and_render(
                             _tag = "[OSB]" if _is_osb else "[Bubble]"
                             _line_str = f"{_tag} {_i + 1}: {_clean_ocr} || {_api_translations[_i]}"
                             _txt_lines.append(_line_str)
-                            log_message(_line_str, always_print=True)
                             _meta_entries.append({
                                 "index": _i + 1,
                                 "bbox": _bbox,
@@ -1549,10 +1553,16 @@ def translate_and_render(
                         except OSError as _oe:
                             log_message(
                                 f"[Manual TXT] Could not save Meta file: {_oe}",
-                                always_print=True,
+                                verbose=verbose,
                             )
 
                         _txt_content_str = "\n".join(_txt_lines)
+                        _img_display_name = Path(image_path).name
+                        log_message(
+                            f"\n[{_img_display_name}] [Manual TXT] Bản dịch mẫu ({len(_txt_lines)} bubbles):\n"
+                            f"{_txt_content_str}\n",
+                            always_print=True,
+                        )
                         raise TranslationError(
                             f"[Manual TXT] Đã tạo bản dịch mẫu.\n"
                             f"--- CONTENT START ---\n"
@@ -1737,6 +1747,28 @@ def translate_and_render(
                         if bubble_images_b64 and not valid_translations:
                             raise TranslationError("All bubbles failed.")
 
+                if translated_texts:
+                    _img_display_name = Path(image_path).name
+                    _trans_lines = []
+                    for _idx, _t in enumerate(translated_texts):
+                        _ocr = current_ocr_texts[_idx] if _idx < len(current_ocr_texts) else ""
+                        _is_osb = sorted_bubble_data[_idx].get("is_outside_text", False) if _idx < len(sorted_bubble_data) else False
+                        _tag = "[OSB]" if _is_osb else "[Bubble]"
+                        _clean_ocr = " ".join(_ocr.splitlines()) if _ocr else ""
+                        _t_display = _t.strip() if (_t and _t.strip()) else "[Không có bản dịch]"
+                        _trans_lines.append(f"{_tag} {_idx + 1}: {_clean_ocr} || {_t_display}" if _clean_ocr else f"{_tag} {_idx + 1}: {_t_display}")
+                    _header = (
+                        f"[{_img_display_name}] [Manual TXT] Bản dịch ({len(_trans_lines)} bubbles):"
+                        if getattr(config.translation, "manual_json_translation", False)
+                        else f"[{_img_display_name}] Bản dịch ({len(_trans_lines)} bubbles):"
+                    )
+                    log_message(
+                        f"\n{_header}\n"
+                        + "\n".join(_trans_lines)
+                        + "\n",
+                        always_print=True,
+                    )
+
                 if current_ocr_texts:
                     if len(current_ocr_texts) == len(sorted_bubble_data):
                         for bubble, ocr_text in zip(
@@ -1772,10 +1804,48 @@ def translate_and_render(
                         "[NO TEXT]",
                         "[NO TRANSLATION]",
                     }
+                    rendered_bubble_bboxes: list[tuple[int, int, int, int]] = []
                     for i, bubble in enumerate(sorted_bubble_data):
                         bubble["translation"] = translated_texts[i]
                         bbox = bubble["bbox"]
                         text = bubble.get("translation", "")
+
+                        # Render Dedup Guard: Prevent rendering duplicate/overlapping text into the same bubble
+                        is_render_duplicate = False
+                        b_x1, b_y1, b_x2, b_y2 = bbox
+                        b_w, b_h = max(1, b_x2 - b_x1), max(1, b_y2 - b_y1)
+                        b_cx, b_cy = (b_x1 + b_x2) / 2.0, (b_y1 + b_y2) / 2.0
+                        b_area = b_w * b_h
+
+                        for r_x1, r_y1, r_x2, r_y2 in rendered_bubble_bboxes:
+                            r_w, r_h = max(1, r_x2 - r_x1), max(1, r_y2 - r_y1)
+                            r_cx, r_cy = (r_x1 + r_x2) / 2.0, (r_y1 + r_y2) / 2.0
+                            r_area = r_w * r_h
+
+                            ix1, iy1 = max(b_x1, r_x1), max(b_y1, r_y1)
+                            ix2, iy2 = min(b_x2, r_x2), min(b_y2, r_y2)
+                            if ix2 > ix1 and iy2 > iy1:
+                                inter_area = (ix2 - ix1) * (iy2 - iy1)
+                                ioa_b = inter_area / b_area
+                                ioa_r = inter_area / r_area
+                                union_area = b_area + r_area - inter_area
+                                iou = inter_area / union_area if union_area > 0 else 0.0
+
+                                # Centroid distance
+                                dist = ((b_cx - r_cx) ** 2 + (b_cy - r_cy) ** 2) ** 0.5
+                                min_dim = min(b_w, b_h, r_w, r_h)
+
+                                # Strong duplicate indicator: one box nearly contains the other (IoA > 0.60) or heavy overlap (IoU > 0.50)
+                                if iou > 0.50 or ioa_b > 0.60 or ioa_r > 0.60:
+                                    is_render_duplicate = True
+                                    log_message(
+                                        f"Skipping duplicate render for bubble {bbox} ('{text[:25]}...'): overlaps rendered {r_x1, r_y1, r_x2, r_y2} (IoU={iou:.2f}, IoA={ioa_b:.2f})",
+                                        always_print=True,
+                                    )
+                                    break
+
+                        if is_render_duplicate:
+                            continue
                         is_outside_text = bubble.get("is_outside_text", False)
 
                         if (
@@ -2026,6 +2096,7 @@ def translate_and_render(
                                     raise_on_safe_error=False,
                                     text_background_color=text_bg_rgb,
                                     fallback_padding_pixels=osb_padding_pixels,
+                                    is_transparent=True,
                                 )
                                 success = True
                             except Exception as e:
@@ -2060,6 +2131,7 @@ def translate_and_render(
                                             raise_on_safe_error=False,
                                             text_background_color=text_bg_rgb,
                                             fallback_padding_pixels=osb_padding_pixels,
+                                            is_transparent=True,
                                         )
                                         log_message(
                                             "Vertical-stack fallback succeeded",
@@ -2164,6 +2236,8 @@ def translate_and_render(
                                     vertical_stack=vertical_stack,
                                     text_color_rgb=text_color_rgb,
                                     raise_on_safe_error=True,
+                                    is_transparent=bool(bubble.get("is_transparent", False) if isinstance(bubble, dict) else False),
+                                    conjoined_neighbor_bboxes=bubble.get("conjoined_neighbor_bboxes") if isinstance(bubble, dict) else None,
                                 )
                                 success = True
                             except ImageProcessingError as e:
@@ -2254,6 +2328,7 @@ def translate_and_render(
                                             rotation_deg=rotation_deg,
                                             vertical_stack=vertical_stack,
                                             raise_on_safe_error=False,
+                                            conjoined_neighbor_bboxes=bubble.get("conjoined_neighbor_bboxes") if isinstance(bubble, dict) else None,
                                         )
                                         success = True
                                     except (
@@ -2292,6 +2367,7 @@ def translate_and_render(
                                             rotation_deg=rotation_deg,
                                             vertical_stack=vertical_stack,
                                             raise_on_safe_error=False,
+                                            conjoined_neighbor_bboxes=bubble.get("conjoined_neighbor_bboxes") if isinstance(bubble, dict) else None,
                                         )
                                         success = True
                                     except (RenderingError, FontError) as e2:
@@ -2340,6 +2416,7 @@ def translate_and_render(
                                     text_color_rgb=text_color_rgb,
                                     raise_on_safe_error=False,
                                     fallback_padding_pixels=0.0,
+                                    conjoined_neighbor_bboxes=bubble.get("conjoined_neighbor_bboxes") if isinstance(bubble, dict) else None,
                                 )
                                 success = True
                             except Exception as e_em:
@@ -2364,6 +2441,7 @@ def translate_and_render(
                         if success:
                             pil_cleaned_image = rendered_image
                             final_image_to_save = pil_cleaned_image
+                            rendered_bubble_bboxes.append(tuple(bbox))
                         else:
                             log_message(
                                 f"Failed to render bubble {bbox}", verbose=verbose
@@ -2724,11 +2802,13 @@ async def _batch_translate_parallel(
     except CancellationError:
         raise
     except Exception as e:
-        if "--- CONTENT START ---" in str(e) and on_template_ready:
-            m_str = re.search(r"--- CONTENT START ---\n(.*?)\n--- CONTENT END ---", str(e), re.DOTALL)
-            if m_str:
-                on_template_ready(first_img.name, m_str.group(1).strip())
-        log_message(f"Error processing {first_display}: {str(e)}", always_print=True)
+        if "--- CONTENT START ---" in str(e):
+            if on_template_ready:
+                m_str = re.search(r"--- CONTENT START ---\n(.*?)\n--- CONTENT END ---", str(e), re.DOTALL)
+                if m_str:
+                    on_template_ready(first_img.name, m_str.group(1).strip())
+        else:
+            log_message(f"Error processing {first_display}: {str(e)}", always_print=True)
         source_path = resolve_source_path(first_img, source_path_map)
         results["error_count"] += 1
         results["errors"][first_key] = str(e)
@@ -2855,17 +2935,19 @@ async def _batch_translate_parallel(
                     cancelled = True
                     raise
                 except Exception as e:
-                    if "--- CONTENT START ---" in str(e) and on_template_ready:
-                        m_str = re.search(r"--- CONTENT START ---\n(.*?)\n--- CONTENT END ---", str(e), re.DOTALL)
-                        if m_str:
-                            on_template_ready(img_path.name, m_str.group(1).strip())
-                    _, display_path, error_key = _resolve_output_path(
-                        img_path, input_dir, output_dir, config, preserve_structure
-                    )
-                    log_message(
-                        f"Error processing {display_path}: {str(e)}",
-                        always_print=True,
-                    )
+                    if "--- CONTENT START ---" in str(e):
+                        if on_template_ready:
+                            m_str = re.search(r"--- CONTENT START ---\n(.*?)\n--- CONTENT END ---", str(e), re.DOTALL)
+                            if m_str:
+                                on_template_ready(img_path.name, m_str.group(1).strip())
+                    else:
+                        _, display_path, error_key = _resolve_output_path(
+                            img_path, input_dir, output_dir, config, preserve_structure
+                        )
+                        log_message(
+                            f"Error processing {display_path}: {str(e)}",
+                            always_print=True,
+                        )
                     source_path = resolve_source_path(img_path, source_path_map)
                     with results_lock:
                         results["error_count"] += 1
@@ -3119,13 +3201,15 @@ def batch_translate_images(
                 )
                 raise
             except Exception as e:
-                if "--- CONTENT START ---" in str(e) and on_template_ready:
-                    m_str = re.search(r"--- CONTENT START ---\n(.*?)\n--- CONTENT END ---", str(e), re.DOTALL)
-                    if m_str:
-                        on_template_ready(img_path.name, m_str.group(1).strip())
-                log_message(
-                    f"Error processing {display_path}: {str(e)}", always_print=True
-                )
+                if "--- CONTENT START ---" in str(e):
+                    if on_template_ready:
+                        m_str = re.search(r"--- CONTENT START ---\n(.*?)\n--- CONTENT END ---", str(e), re.DOTALL)
+                        if m_str:
+                            on_template_ready(img_path.name, m_str.group(1).strip())
+                else:
+                    log_message(
+                        f"Error processing {display_path}: {str(e)}", always_print=True
+                    )
                 source_path = resolve_source_path(img_path, source_path_map)
                 results["error_count"] += 1
                 results["errors"][error_key] = str(e)
