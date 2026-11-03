@@ -171,7 +171,10 @@ def save_image_with_compression(
 
 
 def calculate_centroid_expansion_box(
-    cleaned_mask: np.ndarray, padding_pixels: float = 4.0, verbose: bool = False
+    cleaned_mask: np.ndarray,
+    padding_pixels: float = 4.0,
+    verbose: bool = False,
+    heal_holes: bool = False,
 ) -> Tuple[Tuple[int, int, int, int], Tuple[float, float]]:
     """
     Calculates a guaranteed safe rendering box within a speech bubble to ensure text
@@ -184,6 +187,8 @@ def calculate_centroid_expansion_box(
         padding_pixels: Minimum distance in pixels that text must maintain from bubble edges.
                        Higher values create more padding but smaller text areas.
         verbose: Whether to print detailed processing information for debugging
+        heal_holes: Whether to bridge holes/hair cutouts using morphological closing and
+                    outer envelope (typically only for SAM/transparent bubbles with occlusions).
 
     Returns:
         Tuple containing:
@@ -193,24 +198,48 @@ def calculate_centroid_expansion_box(
 
     Raises:
         ImageProcessingError: If mask is invalid or calculation fails
-
-    Example:
-        >>> mask = np.zeros((100, 100), dtype=np.uint8)
-        >>> cv2.ellipse(mask, (50, 50), (40, 30), 0, 0, 360, 255, -1)
-        >>> box, centroid = calculate_centroid_expansion_box(mask, padding_pixels=10.0)
-        >>> log_message(f"Safe box: {box}, Centroid: {centroid}", verbose=True)
-        Safe box: (20, 30, 60, 40), Centroid: (50.0, 50.0)
     """
     if cleaned_mask is None or not np.any(cleaned_mask):
         raise ImageProcessingError("Invalid or empty mask provided")
 
     try:
+        mask_2d = (cleaned_mask > 0).astype(np.uint8) * 255
+        if heal_holes:
+            cnts, _ = cv2.findContours(mask_2d, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if cnts:
+                filled_envelope = np.zeros_like(mask_2d)
+                cv2.drawContours(filled_envelope, cnts, -1, 255, thickness=cv2.FILLED)
+
+                bh, bw = mask_2d.shape[:2]
+                k_size = max(7, int(min(bw, bh) * 0.08))
+                close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size))
+                closed_mask = cv2.morphologyEx(filled_envelope, cv2.MORPH_CLOSE, close_kernel)
+
+                cnts_closed, _ = cv2.findContours(closed_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if cnts_closed:
+                    main_c = max(cnts_closed, key=cv2.contourArea)
+                    hull = cv2.convexHull(main_c)
+                    hull_area = cv2.contourArea(hull)
+                    main_area = cv2.contourArea(main_c)
+                    if hull_area > 0 and (main_area / hull_area) > 0.60:
+                        healed_mask = np.zeros_like(mask_2d)
+                        cv2.drawContours(healed_mask, [hull], -1, 255, thickness=cv2.FILLED)
+                    else:
+                        healed_mask = np.zeros_like(mask_2d)
+                        cv2.drawContours(healed_mask, [main_c], -1, 255, thickness=cv2.FILLED)
+                else:
+                    healed_mask = filled_envelope
+            else:
+                healed_mask = mask_2d
+        else:
+            healed_mask = mask_2d
+
         # Treat image edges as hard boundaries. Without this, bubbles touching the border
         # get inflated distance values, pushing the anchor to the edge and collapsing the safe area.
         padded_mask = np.zeros(
-            (cleaned_mask.shape[0] + 2, cleaned_mask.shape[1] + 2), dtype=np.uint8
+            (healed_mask.shape[0] + 2, healed_mask.shape[1] + 2), dtype=np.uint8
         )
-        padded_mask[1:-1, 1:-1] = cleaned_mask
+        padded_mask[1:-1, 1:-1] = healed_mask
         distance_map_padded = cv2.distanceTransform(
             padded_mask, cv2.DIST_L2, cv2.DIST_MASK_PRECISE
         )
@@ -308,6 +337,80 @@ def calculate_centroid_expansion_box(
                 always_print=True,
             )
             raise ImageProcessingError("Failed to create safe area mask")
+
+        # Ensure all 4 corners of the guaranteed box are strictly inside safe_area_mask.
+        # Instead of shrinking width and height uniformly (which heavily penalizes tapered /
+        # diamond-shaped bubbles where corners hit diagonal boundaries near the sharp tips),
+        # prioritize retaining horizontal width (vital for Latin text line wrapping) while
+        # trimming excess height from the tips.
+        half_w = max_safe_width / 2.0
+        half_h = max_safe_height / 2.0
+
+        # Fast path: check if initial box at 1.0 fits directly (rectangular / boxy bubbles)
+        x_left = max(0, min(int(np.floor(centroid_x - half_w)), mask_w - 1))
+        x_right = max(0, min(int(np.ceil(centroid_x + half_w)), mask_w - 1))
+        y_top = max(0, min(int(np.floor(centroid_y - half_h)), mask_h - 1))
+        y_bottom = max(0, min(int(np.ceil(centroid_y + half_h)), mask_h - 1))
+
+        if not (
+            safe_area_mask[y_top, x_left] == 255
+            and safe_area_mask[y_top, x_right] == 255
+            and safe_area_mask[y_bottom, x_left] == 255
+            and safe_area_mask[y_bottom, x_right] == 255
+        ):
+            best_w, best_h = 0, 0
+            best_score = -1.0
+
+            # Scan width ratio from 0.95 down to 0.40, finding the tallest valid height
+            for w_ratio in np.linspace(0.95, 0.40, 23):
+                cur_hw = half_w * w_ratio
+                for h_ratio in np.linspace(1.0, 0.30, 29):
+                    cur_hh = half_h * h_ratio
+                    x_l = max(0, min(int(np.floor(centroid_x - cur_hw)), mask_w - 1))
+                    x_r = max(0, min(int(np.ceil(centroid_x + cur_hw)), mask_w - 1))
+                    y_t = max(0, min(int(np.floor(centroid_y - cur_hh)), mask_h - 1))
+                    y_b = max(0, min(int(np.ceil(centroid_y + cur_hh)), mask_h - 1))
+
+                    if (
+                        safe_area_mask[y_t, x_l] == 255
+                        and safe_area_mask[y_t, x_r] == 255
+                        and safe_area_mask[y_b, x_l] == 255
+                        and safe_area_mask[y_b, x_r] == 255
+                    ):
+                        cur_w = cur_hw * 2.0
+                        cur_h = cur_hh * 2.0
+                        # Strongly reward width (essential for word fitting) while rewarding height
+                        score = (cur_w ** 1.2) * (cur_h ** 0.8)
+                        if score > best_score:
+                            best_score = score
+                            best_w = int(round(cur_w))
+                            best_h = int(round(cur_h))
+                        break
+
+            if best_w > 0 and best_h > 0:
+                max_safe_width = best_w
+                max_safe_height = best_h
+            else:
+                # Fallback to uniform shrinking if no suitable rectangle was found
+                scale = 0.95
+                for _ in range(30):
+                    cur_hw = half_w * scale
+                    cur_hh = half_h * scale
+                    x_l = max(0, min(int(np.floor(centroid_x - cur_hw)), mask_w - 1))
+                    x_r = max(0, min(int(np.ceil(centroid_x + cur_hw)), mask_w - 1))
+                    y_t = max(0, min(int(np.floor(centroid_y - cur_hh)), mask_h - 1))
+                    y_b = max(0, min(int(np.ceil(centroid_y + cur_hh)), mask_h - 1))
+
+                    if (
+                        safe_area_mask[y_t, x_l] == 255
+                        and safe_area_mask[y_t, x_r] == 255
+                        and safe_area_mask[y_b, x_l] == 255
+                        and safe_area_mask[y_b, x_r] == 255
+                    ):
+                        max_safe_width = int(round(cur_hw * 2.0))
+                        max_safe_height = int(round(cur_hh * 2.0))
+                        break
+                    scale *= 0.95
 
         box_x_float = centroid_x - max_safe_width / 2.0
         box_y_float = centroid_y - max_safe_height / 2.0

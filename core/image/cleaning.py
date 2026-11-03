@@ -277,7 +277,30 @@ def process_single_bubble(
             raise CleaningError(f"Empty mask for detection {detection_bbox}")
 
         mean_pixel_value = np.mean(masked_pixels)
-        is_black_bubble = mean_pixel_value < GRAYSCALE_MIDPOINT
+        p75_value = float(np.percentile(masked_pixels, 75))
+        p60_value = float(np.percentile(masked_pixels, 60))
+
+        # A true black bubble is dominated by dark pixels (text is only ~15-20% white ink).
+        # When a white bubble is on a dark panel (e.g. with a rectangular bbox mask from RT-DETR),
+        # dark corners can pull mean < 128, but p75 (or center core) remains bright (> 180).
+        if mean_pixel_value < GRAYSCALE_MIDPOINT:
+            if p75_value > 180 or p60_value > 150:
+                is_black_bubble = False
+            elif detection_bbox is not None:
+                # Check center core (middle 50% box)
+                bx1, by1, bx2, by2 = [int(round(v)) for v in detection_bbox]
+                cy1, cy2 = by1 + (by2 - by1) // 4, by2 - (by2 - by1) // 4
+                cx1, cx2 = bx1 + (bx2 - bx1) // 4, bx2 - (bx2 - bx1) // 4
+                if cy2 > cy1 and cx2 > cx1:
+                    core_mean = float(np.mean(img_gray[cy1:cy2, cx1:cx2]))
+                    is_black_bubble = core_mean < GRAYSCALE_MIDPOINT
+                else:
+                    is_black_bubble = True
+            else:
+                is_black_bubble = True
+        else:
+            is_black_bubble = False
+
         fill_color_bgr = (0, 0, 0) if is_black_bubble else (255, 255, 255)
         is_colored_bubble = False
         sample_color_bgr: tuple[int, int, int] = fill_color_bgr
@@ -538,6 +561,96 @@ def process_single_bubble(
         )
         raise CleaningError("Failed to process bubble mask") from e
 
+def estimate_bubble_orientation_angle(
+    bubble_mask: np.ndarray,
+    raw_text_tilt_deg: float = 0.0,
+    raw_text_conf: float = 0.0,
+    min_bubble_aspect_ratio: float = 1.25,
+    min_tilt_threshold_deg: float = 5.0,
+    max_tilt_threshold_deg: float = 30.0,
+) -> float:
+    """Dual-Consensus Tilt Guard for Speech Bubbles.
+
+    Determines if a speech bubble is truly rotated or upright (0.0 deg).
+    1. Extracts the largest outer contour of the bubble interior mask.
+    2. Measures geometric orientation using minAreaRect and fitEllipse.
+    3. If the bubble is nearly circular/square or upright (< 5 deg from vertical):
+       forces 0.0 deg (neutralizes false Radon/PCA text-crop tilts on vertical CJK text).
+    4. If the bubble is elongated and physically tilted (5 deg <= abs(angle) <= 30 deg):
+       validates with text ink or adopts the verified bubble orientation angle.
+    """
+    if bubble_mask is None or not np.any(bubble_mask):
+        return 0.0
+
+    cnts, _ = cv2.findContours(
+        (bubble_mask > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+    if not cnts:
+        return 0.0
+
+    main_cnt = max(cnts, key=cv2.contourArea)
+    if cv2.contourArea(main_cnt) < 100:
+        return 0.0
+
+    bubble_angle = None
+    aspect_ratio = 1.0
+
+    # 1. Orientation via fitEllipse if sufficient points exist
+    if len(main_cnt) >= 5:
+        try:
+            center, (d1, d2), el_angle = cv2.fitEllipse(main_cnt)
+            major = max(d1, d2)
+            minor = max(1.0, min(d1, d2))
+            aspect_ratio = major / minor
+            if el_angle > 90.0:
+                bubble_angle = float(el_angle - 180.0)
+            else:
+                bubble_angle = float(el_angle)
+        except Exception:
+            bubble_angle = None
+
+    # 2. Fallback or cross-check via minAreaRect
+    if bubble_angle is None or aspect_ratio < 1.05:
+        rect_center, (rw, rh), rect_angle = cv2.minAreaRect(main_cnt)
+        major = max(rw, rh)
+        minor = max(1.0, min(rw, rh))
+        aspect_ratio = major / minor
+        if rw < rh:
+            bubble_angle = float(rect_angle)
+        else:
+            bubble_angle = float(rect_angle + 90.0)
+
+    if bubble_angle is None:
+        return 0.0
+
+    while bubble_angle > 90.0:
+        bubble_angle -= 180.0
+    while bubble_angle < -90.0:
+        bubble_angle += 180.0
+
+    # Layer 1: Upright or nearly circular bubbles snap strictly to 0.0 deg
+    if aspect_ratio < min_bubble_aspect_ratio or abs(bubble_angle) < min_tilt_threshold_deg:
+        return 0.0
+
+    # Guard: If detected text ink is upright or reliable, strictly trust text orientation over bubble contour
+    if raw_text_conf >= 0.35 and abs(raw_text_tilt_deg) < min_tilt_threshold_deg:
+        return 0.0
+
+    # Guard: Rectangular / boxy speech & narration boxes (solidity > 0.80) are aligned with panel frames; never tilt
+    rect_box = cv2.boundingRect(main_cnt)
+    bbox_area = float(max(1, rect_box[2] * rect_box[3]))
+    if (cv2.contourArea(main_cnt) / bbox_area) > 0.80:
+        return 0.0
+
+    # Layer 2: Bubble shape itself is tilted
+    # Strictly require consensus between text ink and bubble geometry to prevent false tilts
+    # caused by hair cutouts, spikes, or irregular contour boundaries.
+    if min_tilt_threshold_deg <= abs(bubble_angle) <= max_tilt_threshold_deg:
+        if raw_text_conf >= 0.4 and (bubble_angle * raw_text_tilt_deg) > 0 and abs(raw_text_tilt_deg) >= 5.0:
+            return float(bubble_angle)
+
+    return 0.0
+
 
 def clean_speech_bubbles(
     image_input: Union[str, Path, Image.Image],
@@ -616,6 +729,9 @@ def clean_speech_bubbles(
         else:
             pil_image = image_input
             image_path = None  # In-memory image has no path
+
+        if pil_image.mode != "RGB":
+            pil_image = pil_image.convert("RGB")
 
         image = pil_to_cv2(pil_image)
         img_height, img_width = image.shape[:2]
@@ -911,18 +1027,23 @@ def clean_speech_bubbles(
                                             angle_cand, tilt_conf, _, _ = detect_crop_tilt_angle(
                                                 text_crop, is_dark_text=True
                                             )
-                                            if (
-                                                tilt_conf >= auto_rotate_confidence_threshold
-                                                and 3.0 <= abs(angle_cand) <= 25.0
-                                            ):
-                                                rotation_deg = float(angle_cand)
-                                            elif abs(angle_cand) > 25.0:
+                                            # Dual-Consensus Tilt Guard: verify text tilt with bubble geometry
+                                            bubble_ref_mask = int_mask if int_mask is not None else ref_mask
+                                            rotation_deg = estimate_bubble_orientation_angle(
+                                                bubble_ref_mask,
+                                                raw_text_tilt_deg=float(angle_cand),
+                                                raw_text_conf=float(tilt_conf),
+                                                min_tilt_threshold_deg=8.5,
+                                                max_tilt_threshold_deg=25.0,
+                                            )
+                                            if rotation_deg != 0.0:
                                                 log_message(
-                                                    f"Detection {detection.get('bbox')}: text tilt {angle_cand:.1f}° ignored (>25.0° spike/speedline noise)",
+                                                    f"Detection {detection.get('bbox')}: bubble tilt verified {rotation_deg:.1f}° (text conf: {tilt_conf:.2f})",
                                                     verbose=verbose,
                                                 )
+                                            else:
                                                 log_message(
-                                                    f"Detection {detection.get('bbox')}: text tilt detected {rotation_deg:.1f}° (conf: {tilt_conf:.2f})",
+                                                    f"Detection {detection.get('bbox')}: upright bubble snapped to 0.0° (raw text tilt: {angle_cand:.1f}°)",
                                                     verbose=verbose,
                                                 )
                     except Exception as e:
@@ -930,11 +1051,6 @@ def clean_speech_bubbles(
                             f"Text tilt detection failed for {detection.get('bbox')}: {e}",
                             verbose=verbose,
                         )
-
-                    # Mask boundary rotation fallback intentionally removed:
-                    # oval/elliptical bubbles are often tilted for artistic framing,
-                    # but dialogue text inside remains upright (0 deg).
-                    # Rotation is strictly driven by actual text ink tilt above.
 
                 processed_bubbles.append(
                     {
