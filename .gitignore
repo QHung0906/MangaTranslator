@@ -36,3 +36,6 @@ Thumbs.db
 /.vscode/
 *.log
 *.txt
+.superpowers/
+docs/superpowers/
+SESSION_SUMMARY_*.md

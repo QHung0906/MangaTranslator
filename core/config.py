@@ -100,6 +100,7 @@ class TranslationConfig:
     osb_min_side_pixels: int = 128
     special_instructions: Optional[str] = None
     ocr_method: str = "LLM"  # "LLM", "manga-ocr", or "paddleocr-vl-1.6"
+    ocr_fallback_threshold: float = 0.30  # Fallback to manga-ocr when failed bubbles ratio exceeds this
     request_coordinator: Optional[Any] = None
     manual_json_translation: bool = False  # When True, export/import JSON file for manual translation editing
     manual_translation_text: str = ""  # Temporary in-memory translation editing content
@@ -148,6 +149,9 @@ class OutsideTextConfig:
     flux_backend: str = "sdnq"  # "sdcpp", "sdnq", "nunchaku" (Kontext only), "cloudflare", "remote_colab"
     cloudflare_accounts: str = ""  # Multi-line ACCOUNT_ID:API_TOKEN for Cloudflare Workers AI
     colab_server_url: str = ""  # URL of remote Colab inpainting server (e.g. https://xxx.trycloudflare.com)
+    gist_sync_enabled: bool = False
+    gist_id: str = ""
+    gist_github_token: str = ""
     flux_low_vram: bool = False  # Use CPU offload for SDNQ
     flux_sdcpp_cache_mode: str = "none"
     flux_sdcpp_diffusion_quant: str = "Q4_K_M"
