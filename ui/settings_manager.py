@@ -189,7 +189,7 @@ DEFAULT_SETTINGS = {
     "conjoined_confidence": 0.35,
     "panel_confidence": 0.25,
     "seg_model": "yolo",  # "sam3", "sam2", or "yolo"
-    "bubble_detector_model": "yolo_2",  # "yolo_1" or "yolo_2"
+    "bubble_detector_model": "yolo_2",  # "yolo_1", "yolo_2", or "rtdetr"
     "conjoined_detection": True,
     "use_osb_text_verification": True,
     "use_panel_sorting": True,
@@ -257,6 +257,12 @@ DEFAULT_SETTINGS = {
     "outside_text_flux_backend": "sdnq",
     "outside_text_cloudflare_accounts": "",
     "outside_text_colab_server_url": "",
+    "outside_text_colab_mode": "tailscale",
+    "outside_text_colab_tailscale_url": "",
+    "outside_text_colab_cloudflare_url": "",
+    "outside_text_gist_sync_enabled": False,
+    "outside_text_gist_id": "",
+    "outside_text_gist_github_token": "",
     "outside_text_flux_low_vram": False,
     "outside_text_flux_sdcpp_cache_mode": "none",
     "outside_text_flux_sdcpp_diffusion_quant": "Q4_K_M",
@@ -304,6 +310,7 @@ DEFAULT_BATCH_SETTINGS = {
     "batch_retry_failed_once": False,
     "batch_previous_context_image_count": 0,
     "batch_previous_context_text_count": 3,
+    "batch_chat_chunk_size": 10,
 }
 
 
@@ -334,6 +341,10 @@ CANONICAL_CONFIG_KEY_ORDER: List[str] = [
     "openrouter_api_key",
     "openai_compatible_url",
     "openai_compatible_api_key",
+    "omniroute_url",
+    "omniroute_api_key",
+    "ninerouter_url",
+    "ninerouter_api_key",
     # Translation behavior / LLM options
     "input_language",
     "output_language",
@@ -394,6 +405,14 @@ CANONICAL_CONFIG_KEY_ORDER: List[str] = [
     "outside_text_huggingface_token",
     "outside_text_inpainting_method",
     "outside_text_flux_backend",
+    "outside_text_cloudflare_accounts",
+    "outside_text_colab_server_url",
+    "outside_text_colab_mode",
+    "outside_text_colab_tailscale_url",
+    "outside_text_colab_cloudflare_url",
+    "outside_text_gist_sync_enabled",
+    "outside_text_gist_id",
+    "outside_text_gist_github_token",
     "outside_text_flux_low_vram",
     "outside_text_flux_sdcpp_cache_mode",
     "outside_text_flux_sdcpp_diffusion_quant",
@@ -449,6 +468,7 @@ CANONICAL_CONFIG_KEY_ORDER: List[str] = [
     "batch_retry_failed_once",
     "batch_previous_context_image_count",
     "batch_previous_context_text_count",
+    "batch_chat_chunk_size",
 ]
 
 
@@ -478,6 +498,10 @@ def save_config(incoming_settings: Dict[str, Any]):
         all_defaults = {**DEFAULT_SETTINGS, **DEFAULT_BATCH_SETTINGS}
         known_keys.add("openai_compatible_url")
         known_keys.add("openai_compatible_api_key")
+        known_keys.add("omniroute_url")
+        known_keys.add("omniroute_api_key")
+        known_keys.add("ninerouter_url")
+        known_keys.add("ninerouter_api_key")
         known_keys.add("translation_mode")
 
         config_to_write = {}
@@ -503,23 +527,44 @@ def save_config(incoming_settings: Dict[str, Any]):
         old_provider_models = current_config_on_disk.get("provider_models", {})
         if old_provider_models != provider_models_to_save:
             changed_setting_keys.append("provider_models")
+        SECURE_KEYS = {
+            "google_api_key",
+            "omniroute_api_key",
+            "ninerouter_api_key",
+            "outside_text_cloudflare_accounts",
+        }
+
         config_to_write["provider_models"] = provider_models_to_save
 
         for key in known_keys:
             if key == "provider_models":
                 continue
+            if key in SECURE_KEYS:
+                config_to_write[key] = ""
+                continue
             incoming_value = incoming_settings.get(key)
             current_value_on_disk = current_config_on_disk.get(key)
             default_value = all_defaults.get(key)
 
+            fallback_value = (
+                current_value_on_disk
+                if current_value_on_disk is not None
+                else default_value
+            )
             value_to_write = (
-                incoming_value if incoming_value is not None else default_value
+                incoming_value if incoming_value is not None else fallback_value
             )
             config_to_write[key] = value_to_write
 
             changed = False
             if key in current_config_on_disk:
-                if current_value_on_disk != value_to_write:
+                if isinstance(current_value_on_disk, str) and isinstance(value_to_write, str):
+                    if (
+                        current_value_on_disk.replace("\r\n", "\n").strip()
+                        != value_to_write.replace("\r\n", "\n").strip()
+                    ):
+                        changed = True
+                elif current_value_on_disk != value_to_write:
                     changed = True
             elif value_to_write != default_value:
                 changed = True
@@ -530,6 +575,15 @@ def save_config(incoming_settings: Dict[str, Any]):
         config_to_write = clamp_settings(config_to_write)
 
         os.makedirs(CONFIG_FILE.parent, exist_ok=True)
+
+        # Auto-backup existing config before overwriting
+        if CONFIG_FILE.exists():
+            try:
+                import shutil
+                bak_file = CONFIG_FILE.with_suffix(".json.bak")
+                shutil.copy2(CONFIG_FILE, bak_file)
+            except Exception:
+                pass
 
         # Reorder keys according to canonical order, then append unknown keys alphabetically
         known_in_order = [k for k in CANONICAL_CONFIG_KEY_ORDER if k in config_to_write]
@@ -581,6 +635,27 @@ def get_saved_settings() -> Dict[str, Any]:
                     always_print=True,
                 )
                 settings["provider_models"] = DEFAULT_SETTINGS["provider_models"].copy()
+
+            try:
+                from core.services.credentials import get_secure_api_keys, get_secure_cloudflare_accounts
+                if not settings.get("omniroute_api_key"):
+                    omni_keys = get_secure_api_keys("OmniRoute")
+                    if omni_keys:
+                        settings["omniroute_api_key"] = omni_keys[0]
+                if not settings.get("ninerouter_api_key"):
+                    nine_keys = get_secure_api_keys("9router")
+                    if nine_keys:
+                        settings["ninerouter_api_key"] = nine_keys[0]
+                if not settings.get("google_api_key"):
+                    g_keys = get_secure_api_keys("Google")
+                    if g_keys:
+                        settings["google_api_key"] = "\n".join(g_keys)
+                if not settings.get("outside_text_cloudflare_accounts"):
+                    cf_accs = get_secure_cloudflare_accounts()
+                    if cf_accs:
+                        settings["outside_text_cloudflare_accounts"] = "\n".join(cf_accs)
+            except Exception:
+                pass
 
             # Back-compat: migrate older configs
             try:
@@ -694,19 +769,25 @@ def get_saved_settings() -> Dict[str, Any]:
 
 
 def reset_to_defaults() -> Dict[str, Any]:
-    """Reset all settings to default values, preserving API keys and YOLO model if they exist."""
+    """Reset all settings to default values, preserving API keys, Colab URLs, fonts, and model choices."""
     settings = {}
     settings.update(DEFAULT_SETTINGS)
     settings.update(DEFAULT_BATCH_SETTINGS)
 
-    # Preserve existing keys if they exist in the current saved config
-    current_saved = {}
+    # Auto-backup before reset
     if CONFIG_FILE.exists():
+        try:
+            import shutil
+            bak_file = CONFIG_FILE.with_suffix(".json.bak")
+            shutil.copy2(CONFIG_FILE, bak_file)
+        except Exception:
+            pass
+
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 current_saved = json.load(f)
         except Exception:
-            pass
+            current_saved = {}
 
         preserved_keys = [
             "google_api_key",
@@ -729,6 +810,10 @@ def reset_to_defaults() -> Dict[str, Any]:
             "ninerouter_url",
             "ninerouter_api_key",
             "outside_text_huggingface_token",
+            "outside_text_colab_server_url",
+            "outside_text_colab_mode",
+            "outside_text_colab_tailscale_url",
+            "outside_text_colab_cloudflare_url",
         ]
         for key in preserved_keys:
             if key in current_saved:
@@ -754,16 +839,14 @@ def reset_to_defaults() -> Dict[str, Any]:
         else:
             settings["provider_models"] = DEFAULT_SETTINGS["provider_models"].copy()
 
-    # If provider_models wasn't preserved, use defaults
-    if "provider_models" not in settings:
-        settings["provider_models"] = DEFAULT_SETTINGS["provider_models"].copy()
-
     # Determine model_name from preserved provider_models
     preserved_provider = settings.get("provider", DEFAULT_SETTINGS["provider"])
+    if "provider_models" not in settings:
+        settings["provider_models"] = DEFAULT_SETTINGS["provider_models"].copy()
     settings["model_name"] = settings["provider_models"].get(preserved_provider)
     _apply_provider_sampling_defaults(settings, preserved_provider)
     settings["cleaning_only"] = DEFAULT_SETTINGS["cleaning_only"]
     settings["upscaling_only"] = DEFAULT_SETTINGS["upscaling_only"]
     settings["translation_mode"] = DEFAULT_SETTINGS["translation_mode"]
 
-    return settings
+    return clamp_settings(settings)

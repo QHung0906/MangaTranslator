@@ -262,7 +262,54 @@
     white-space: nowrap !important;
 }
 
-#colab_connection_status,
+#outside_text_colab_mode {
+    border: none !important;
+    background: transparent !important;
+    padding: 0 !important;
+    margin: 4px 0 8px 0 !important;
+}
+
+#outside_text_colab_mode .wrap {
+    display: inline-flex !important;
+    gap: 8px !important;
+    padding: 3px !important;
+    background: var(--background-fill-secondary, #f3f4f6) !important;
+    border-radius: 8px !important;
+    border: 1px solid var(--border-color-primary, #e5e7eb) !important;
+}
+
+.dark #outside_text_colab_mode .wrap {
+    background: #1e293b !important;
+    border-color: #334155 !important;
+}
+
+#outside_text_colab_mode label {
+    margin: 0 !important;
+    padding: 4px 14px !important;
+    border-radius: 6px !important;
+    font-size: 13px !important;
+    font-weight: 500 !important;
+    cursor: pointer !important;
+    transition: all 0.15s ease !important;
+    border: none !important;
+    background: transparent !important;
+}
+
+#outside_text_colab_mode label:has(input:checked),
+#outside_text_colab_mode label.selected {
+    background: #ffffff !important;
+    color: #f97316 !important;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1) !important;
+    font-weight: 600 !important;
+}
+
+.dark #outside_text_colab_mode label:has(input:checked),
+.dark #outside_text_colab_mode label.selected {
+    background: #0f172a !important;
+    color: #fb923c !important;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3) !important;
+}
+
 #endpoint_connection_status {
     align-self: center !important;
     margin: 4px 8px 0 0 !important;
@@ -270,11 +317,336 @@
     white-space: nowrap !important;
 }
 
-#colab_connection_status p,
 #endpoint_connection_status p {
     margin: 0 !important;
     padding: 0 !important;
     white-space: nowrap !important;
+}
+
+/* --- GIST ACCORDION OVERFLOW CONTAINMENT --- */
+#gist_sync_accordion {
+    overflow-x: hidden !important;
+    width: 100% !important;
+    margin-top: 8px !important;
+}
+
+#gist_sync_accordion > .label-wrap {
+    overflow: hidden !important;
+}
+
+#gist_sync_accordion .accordion-content {
+    overflow-x: hidden !important;
+}
+
+/* --- REMOTE INPAINTING CLUSTER STATUS TABLE & ACCORDION --- */
+details.cluster-details-accordion {
+    width: 100%;
+    margin-top: 8px;
+    border: 1px solid var(--border-color-primary, #e2e8f0);
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--background-fill-primary, #ffffff);
+}
+
+.dark details.cluster-details-accordion {
+    background: #1e293b;
+    border-color: #334155;
+}
+
+details.cluster-details-accordion summary.cluster-summary-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 12px;
+    background: var(--background-fill-secondary, #f8fafc);
+    cursor: pointer;
+    user-select: none;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--body-text-color-subdued, #64748b);
+    list-style: none;
+    transition: background 0.15s ease;
+}
+
+details.cluster-details-accordion summary.cluster-summary-bar:hover {
+    background: #f1f5f9;
+}
+
+.dark details.cluster-details-accordion summary.cluster-summary-bar {
+    background: #0f172a;
+    color: #94a3b8;
+}
+
+.dark details.cluster-details-accordion summary.cluster-summary-bar:hover {
+    background: #1e293b;
+}
+
+details.cluster-details-accordion summary::-webkit-details-marker {
+    display: none;
+}
+
+.cluster-summary-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.cluster-accordion-arrow {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-right: 2px solid currentColor;
+    border-bottom: 2px solid currentColor;
+    transform: rotate(-45deg);
+    transition: transform 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+    margin-right: 4px;
+}
+
+details.cluster-details-accordion[open] .cluster-accordion-arrow {
+    transform: rotate(45deg);
+}
+
+details.cluster-details-accordion[open] summary.cluster-summary-bar {
+    border-bottom: 1px solid var(--border-color-primary, #e2e8f0);
+}
+
+.dark details.cluster-details-accordion[open] summary.cluster-summary-bar {
+    border-bottom-color: #334155;
+}
+
+.cluster-table-container {
+    width: 100%;
+    margin-top: 0;
+    border: none;
+    border-radius: 0;
+    max-height: 220px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    background: var(--background-fill-primary, #ffffff);
+}
+
+.cluster-table-container::-webkit-scrollbar {
+    width: 6px;
+}
+
+.cluster-table-container::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+.cluster-table-container::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.4);
+    border-radius: 3px;
+}
+
+.cluster-table-container::-webkit-scrollbar-thumb:hover {
+    background: rgba(100, 116, 139, 0.7);
+}
+
+.dark .cluster-table-container {
+    background: #1e293b;
+    border-color: #334155;
+}
+
+.cluster-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    text-align: left;
+}
+
+.cluster-table th {
+    background: var(--background-fill-secondary, #f8fafc);
+    color: var(--body-text-color-subdued, #64748b);
+    font-weight: 600;
+    font-size: 11.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border-color-primary, #e2e8f0);
+    position: sticky;
+    top: 0;
+    z-index: 2;
+}
+
+.dark .cluster-table th {
+    background: #0f172a;
+    border-color: #334155;
+    color: #94a3b8;
+}
+
+.cluster-table td {
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border-color-primary, #f1f5f9);
+    vertical-align: middle;
+}
+
+.dark .cluster-table td {
+    border-color: #334155;
+}
+
+.cluster-table tr:last-child td {
+    border-bottom: none;
+}
+
+.cluster-url-cell {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12.5px;
+    color: var(--body-text-color, #1e293b);
+    word-break: break-all;
+}
+
+.dark .cluster-url-cell {
+    color: #f1f5f9;
+}
+
+.cluster-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 9999px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 16px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+}
+
+.cluster-badge.badge-online {
+    background: #dcfce7;
+    color: #15803d;
+}
+
+.dark .cluster-badge.badge-online {
+    background: rgba(22, 163, 74, 0.2);
+    color: #4ade80;
+}
+
+.cluster-badge.badge-offline {
+    background: #fee2e2;
+    color: #b91c1c;
+}
+
+.dark .cluster-badge.badge-offline {
+    background: rgba(239, 68, 68, 0.2);
+    color: #f87171;
+}
+
+.cluster-badge.badge-ready {
+    background: #f1f5f9;
+    color: #64748b;
+}
+
+.dark .cluster-badge.badge-ready {
+    background: #334155;
+    color: #cbd5e1;
+}
+
+.cluster-badge.badge-testing {
+    background: #fef9c3;
+    color: #a16207;
+}
+
+.dark .cluster-badge.badge-testing {
+    background: rgba(234, 179, 8, 0.2);
+    color: #fde047;
+}
+
+.cluster-details-cell {
+    font-size: 12px;
+    color: var(--body-text-color-subdued, #64748b);
+}
+
+.dark .cluster-details-cell {
+    color: #94a3b8;
+}
+
+.cluster-table-empty {
+    padding: 16px;
+    text-align: center;
+    color: var(--body-text-color-subdued, #94a3b8);
+    font-size: 13px;
+    font-style: italic;
+}
+
+/* --- COLAB SERVER SPLIT-VIEW GRID & SYNCHRONIZED STATUS --- */
+#colab-header-controls {
+    display: flex !important;
+    align-items: center !important;
+    justify-content: flex-end !important;
+    gap: 8px !important;
+}
+
+#colab-server-grid {
+    display: flex !important;
+    gap: 12px !important;
+    margin-top: 4px !important;
+    align-items: stretch !important;
+}
+
+#outside_text_colab_server_url textarea {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace !important;
+    font-size: 13px !important;
+    line-height: 24px !important;
+    padding: 8px 12px !important;
+    resize: none !important;
+}
+
+#colab_connection_status {
+    margin: 0 !important;
+    padding: 0 !important;
+    width: 100% !important;
+    height: 100% !important;
+    display: flex !important;
+    flex-direction: column !important;
+}
+
+.colab-status-container {
+    display: flex;
+    flex-direction: column;
+    background: var(--background-fill-secondary, #f8fafc);
+    border: 1px solid var(--border-color-primary, #e2e8f0);
+    border-radius: 8px;
+    padding: 8px 12px;
+    box-sizing: border-box;
+    height: 100%;
+    min-height: 116px;
+    max-height: 160px;
+    overflow-y: auto;
+    overflow-x: hidden;
+}
+
+.dark .colab-status-container {
+    background: #1e293b;
+    border-color: #334155;
+}
+
+.colab-status-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 24px;
+    min-height: 24px;
+    line-height: 24px;
+    font-size: 12.5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.colab-status-row.status-online {
+    color: #16a34a;
+    font-weight: 500;
+}
+
+.colab-status-row.status-offline {
+    color: #ef4444;
+    font-weight: 500;
+}
+
+.colab-status-row.status-warn {
+    color: #eab308;
+    font-weight: 500;
 }
 
 /* --- TEST BUTTONS (COLAB & ENDPOINT) --- */

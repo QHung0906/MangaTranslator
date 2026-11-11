@@ -28,7 +28,7 @@ class UIDetectionSettings:
     conjoined_confidence: float = 0.35
     panel_confidence: float = 0.25
     seg_model: str = "yolo"  # "sam3", "sam2", or "yolo"
-    bubble_detector_model: str = "yolo_2"  # "yolo_1" or "yolo_2"
+    bubble_detector_model: str = "yolo_2"  # "yolo_1", "yolo_2", or "rtdetr"
     conjoined_detection: bool = True
     use_panel_sorting: bool = True
     use_osb_text_verification: bool = True
@@ -145,6 +145,12 @@ class UIOutsideTextSettings:
     flux_backend: str = "sdnq"  # "sdcpp", "sdnq", "nunchaku" (Kontext only), "cloudflare", "remote_colab"
     cloudflare_accounts: str = ""
     colab_server_url: str = ""
+    colab_mode: str = "tailscale"  # "tailscale" or "cloudflare"
+    colab_tailscale_url: str = ""
+    colab_cloudflare_url: str = ""
+    gist_sync_enabled: bool = False
+    gist_id: str = ""
+    gist_github_token: str = ""
     flux_low_vram: bool = False  # Use CPU offload for SDNQ
     flux_sdcpp_cache_mode: str = "none"
     flux_sdcpp_diffusion_quant: str = "Q4_K_M"
@@ -248,6 +254,7 @@ class UIConfigState:
     batch_retry_failed_once: bool = False
     batch_previous_context_image_count: int = 0
     batch_previous_context_text_count: int = 3
+    batch_chat_chunk_size: int = 10
 
     def to_save_dict(self) -> Dict[str, Any]:
         """Converts the UI state into a dictionary suitable for saving to config.json."""
@@ -329,6 +336,12 @@ class UIConfigState:
             "outside_text_flux_backend": self.outside_text.flux_backend,
             "outside_text_cloudflare_accounts": self.outside_text.cloudflare_accounts,
             "outside_text_colab_server_url": self.outside_text.colab_server_url,
+            "outside_text_colab_mode": self.outside_text.colab_mode,
+            "outside_text_colab_tailscale_url": self.outside_text.colab_tailscale_url,
+            "outside_text_colab_cloudflare_url": self.outside_text.colab_cloudflare_url,
+            "outside_text_gist_sync_enabled": self.outside_text.gist_sync_enabled,
+            "outside_text_gist_id": self.outside_text.gist_id,
+            "outside_text_gist_github_token": self.outside_text.gist_github_token,
             "outside_text_flux_low_vram": self.outside_text.flux_low_vram,
             "outside_text_flux_sdcpp_cache_mode": self.outside_text.flux_sdcpp_cache_mode,
             "outside_text_flux_sdcpp_diffusion_quant": self.outside_text.flux_sdcpp_diffusion_quant,
@@ -411,6 +424,7 @@ class UIConfigState:
                 else 0
             ),
             "batch_previous_context_text_count": self.batch_previous_context_text_count,
+            "batch_chat_chunk_size": int(self.batch_chat_chunk_size),
         }
         return data
 
@@ -502,6 +516,30 @@ class UIConfigState:
                 colab_server_url=data.get(
                     "outside_text_colab_server_url",
                     defaults.get("outside_text_colab_server_url", ""),
+                ),
+                colab_mode=data.get(
+                    "outside_text_colab_mode",
+                    defaults.get("outside_text_colab_mode", "tailscale"),
+                ),
+                colab_tailscale_url=data.get(
+                    "outside_text_colab_tailscale_url",
+                    defaults.get("outside_text_colab_tailscale_url", ""),
+                ),
+                colab_cloudflare_url=data.get(
+                    "outside_text_colab_cloudflare_url",
+                    defaults.get("outside_text_colab_cloudflare_url", ""),
+                ),
+                gist_sync_enabled=data.get(
+                    "outside_text_gist_sync_enabled",
+                    defaults.get("outside_text_gist_sync_enabled", False),
+                ),
+                gist_id=data.get(
+                    "outside_text_gist_id",
+                    defaults.get("outside_text_gist_id", ""),
+                ),
+                gist_github_token=data.get(
+                    "outside_text_gist_github_token",
+                    defaults.get("outside_text_gist_github_token", ""),
                 ),
                 flux_low_vram=data.get("outside_text_flux_low_vram", False),
                 flux_sdcpp_cache_mode=data.get(
@@ -801,6 +839,9 @@ class UIConfigState:
             batch_previous_context_text_count=int(
                 data.get("batch_previous_context_text_count", 3)
             ),
+            batch_chat_chunk_size=int(
+                data.get("batch_chat_chunk_size", 10)
+            ),
         )
 
 
@@ -959,6 +1000,9 @@ def map_ui_to_backend_config(
         flux_backend=ui_state.outside_text.flux_backend,
         cloudflare_accounts=ui_state.outside_text.cloudflare_accounts,
         colab_server_url=ui_state.outside_text.colab_server_url,
+        gist_sync_enabled=ui_state.outside_text.gist_sync_enabled,
+        gist_id=ui_state.outside_text.gist_id,
+        gist_github_token=ui_state.outside_text.gist_github_token,
         flux_low_vram=ui_state.outside_text.flux_low_vram,
         flux_sdcpp_cache_mode=ui_state.outside_text.flux_sdcpp_cache_mode,
         flux_sdcpp_diffusion_quant=ui_state.outside_text.flux_sdcpp_diffusion_quant,
@@ -1013,7 +1057,7 @@ def map_ui_to_backend_config(
         test_mode=ui_state.general.test_mode,
         parallel_requests=ui_state.batch_parallel_requests if is_batch else 1,
         batch_parallel_within_pages=(
-            bool(ui_state.batch_parallel_within_pages) if is_batch else False
+            bool(ui_state.batch_parallel_within_pages)
         ),
         overlap_llm_with_inpaint=bool(ui_state.general.overlap_llm_with_inpaint),
         retry_failed_once=(

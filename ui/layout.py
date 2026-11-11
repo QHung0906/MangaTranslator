@@ -19,11 +19,11 @@ _FLUX_BACKEND_CHOICES_KLEIN = [
     ("sd.cpp", "sdcpp"),
     ("SDNQ", "sdnq"),
     ("Cloudflare Workers AI", "cloudflare"),
-    ("Remote Colab (T4 GPU)", "remote_colab"),
+    ("Remote Cluster (GPU)", "remote_colab"),
 ]
 _FLUX_BACKEND_CHOICES_REMOTE_ONLY = [
     ("Cloudflare Workers AI", "cloudflare"),
-    ("Remote Colab (T4 GPU)", "remote_colab"),
+    ("Remote Cluster (GPU)", "remote_colab"),
 ]
 _FLUX_BACKEND_CHOICES_KONTEXT = [
     ("sd.cpp", "sdcpp"),
@@ -33,7 +33,7 @@ _FLUX_BACKEND_CHOICES_KONTEXT = [
 _FLUX_BACKEND_CHOICES_DEFAULT = [
     ("SDNQ", "sdnq"),
     ("Cloudflare Workers AI", "cloudflare"),
-    ("Remote Colab (T4 GPU)", "remote_colab"),
+    ("Remote Cluster (GPU)", "remote_colab"),
 ]
 
 
@@ -336,6 +336,25 @@ function() {
             }
         });
     }
+
+    if (!window._colabScrollAttached) {
+        window._colabScrollAttached = true;
+        document.addEventListener('scroll', function(e) {
+            const target = e.target;
+            if (!target) return;
+            if (target.matches && target.matches('#outside_text_colab_server_url textarea')) {
+                const statusContainer = document.querySelector('#colab_connection_status .colab-status-container');
+                if (statusContainer) {
+                    statusContainer.scrollTop = target.scrollTop;
+                }
+            } else if (target.matches && target.matches('#colab_connection_status .colab-status-container')) {
+                const textarea = document.querySelector('#outside_text_colab_server_url textarea');
+                if (textarea) {
+                    textarea.scrollTop = target.scrollTop;
+                }
+            }
+        }, true);
+    }
 }
 """
 
@@ -521,24 +540,8 @@ def create_layout(
                             label="Text Font",
                             value=default_font,
                             filterable=False,
+                            visible=False,
                         )
-                        with gr.Accordion("Translation Settings", open=True):
-                            # Hidden state to store original language selection before manga-ocr forces Japanese
-                            original_language_state = gr.State(
-                                value=saved_settings.get("input_language", "Japanese")
-                            )
-                            input_language = gr.Dropdown(
-                                SOURCE_LANGUAGES,
-                                label="Source Language",
-                                value=saved_settings.get("input_language", "Japanese"),
-                                allow_custom_value=True,
-                            )
-                            output_language = gr.Dropdown(
-                                TARGET_LANGUAGES,
-                                label="Target Language",
-                                value=saved_settings.get("output_language", "English"),
-                                allow_custom_value=True,
-                            )
                         special_instructions = gr.Textbox(
                             label="Special Instructions",
                             placeholder="Give the LLM optional context, formatting instructions, etc.",
@@ -546,13 +549,7 @@ def create_layout(
                             lines=1,
                             max_lines=10,
                             elem_id="translator_special_instructions",
-                        )
-                        overlap_llm_with_inpaint = gr.Checkbox(
-                            label="Overlap LLM With Inpainting",
-                            value=bool(
-                                saved_settings.get("overlap_llm_with_inpaint", False)
-                            ),
-                            info="Run LLM translation concurrently with inpainting.",
+                            visible=not saved_settings.get("manual_json_translation", False),
                         )
                     with gr.Column(scale=1):
                         output_image = gr.Image(
@@ -671,7 +668,7 @@ def create_layout(
                                 batch_chat_init_btn = gr.Button("Load OCR to AI", variant="secondary", scale=2, elem_id="batch_chat_init_btn")
                                 batch_chat_auto_all_btn = gr.Button("Auto Translate All", variant="primary", scale=2, elem_id="batch_chat_auto_all_btn")
                                 batch_chat_chunk_size = gr.Number(
-                                    value=10,
+                                    value=int(saved_settings.get("batch_chat_chunk_size", 10)),
                                     minimum=1,
                                     maximum=50,
                                     step=1,
@@ -691,6 +688,7 @@ def create_layout(
                             lines=1,
                             max_lines=10,
                             elem_id="batch_special_instructions",
+                            visible=not saved_settings.get("manual_json_translation", False),
                         )
                         batch_parallel_requests = gr.Slider(
                             minimum=1,
@@ -860,12 +858,15 @@ def create_layout(
                         ) as group_detection:
                             gr.Markdown("### Speech Bubble Detection")
                             bubble_detector_model = gr.Radio(
-                                choices=["yolo_1", "yolo_2"],
+                                choices=["yolo_1", "yolo_2", "rtdetr"],
                                 value=saved_settings.get(
                                     "bubble_detector_model", "yolo_2"
                                 ),
                                 label="Bubble Detector Model",
-                                info=("Primary YOLO model for bubble detection."),
+                                info=(
+                                    "Primary bubble detector model: yolo_1 (Manga8), yolo_2 (Manga109), "
+                                    "rtdetr (RT-DETR-v2 Transformer - khuyên dùng)."
+                                ),
                             )
                             confidence = gr.Slider(
                                 0.1,
@@ -987,6 +988,30 @@ def create_layout(
                         with gr.Group(
                             visible=False, elem_classes="settings-group"
                         ) as group_translation:
+                            gr.Markdown("### Languages & Context")
+                            original_language_state = gr.State(
+                                value=saved_settings.get("input_language", "Japanese")
+                            )
+                            with gr.Row():
+                                input_language = gr.Dropdown(
+                                    SOURCE_LANGUAGES,
+                                    label="Source Language",
+                                    value=saved_settings.get("input_language", "Japanese"),
+                                    allow_custom_value=True,
+                                )
+                                output_language = gr.Dropdown(
+                                    TARGET_LANGUAGES,
+                                    label="Target Language",
+                                    value=saved_settings.get("output_language", "English"),
+                                    allow_custom_value=True,
+                                )
+                            overlap_llm_with_inpaint = gr.Checkbox(
+                                label="Overlap LLM With Inpainting",
+                                value=bool(
+                                    saved_settings.get("overlap_llm_with_inpaint", False)
+                                ),
+                                info="Run LLM translation concurrently with inpainting.",
+                            )
                             gr.Markdown("### OCR & Translation")
                             config_translation_mode = gr.Radio(
                                 choices=["one-step", "two-step"],
@@ -2078,7 +2103,7 @@ def create_layout(
                                     choices=_flux_backend_choices(_initial_method),
                                     value=_initial_backend,
                                     label="Flux Backend",
-                                    info="SDNQ/sd.cpp for local generation; Cloudflare Workers AI or Remote Colab for cloud acceleration.",
+                                    info="SDNQ/sd.cpp for local generation; Cloudflare Workers AI or Remote Cluster for cloud acceleration.",
                                     visible=_backend_visible,
                                 )
                                 with gr.Column(
@@ -2111,32 +2136,78 @@ def create_layout(
                                     visible=_backend_visible and _initial_backend == "remote_colab",
                                     elem_id="outside_text_colab_group",
                                 ) as outside_text_colab_group:
-                                    with gr.Row() as colab_header_row:
-                                        gr.Markdown(
-                                            "**Colab Server URL**<br>"
-                                            "<span style='font-size:0.85em;color:var(--body-text-color-subdued);'>"
-                                            "HTTPS link generated by Cloudflare Tunnel on Google Colab.</span>"
-                                        )
-                                        colab_connection_status = gr.HTML(
-                                            value="",
-                                            elem_id="colab_connection_status",
-                                        )
-                                        test_colab_connection_btn = gr.Button(
-                                            "Test",
-                                            size="sm",
-                                            scale=0,
-                                            elem_id="test_colab_connection_btn",
-                                        )
+                                    _init_display_url = (
+                                        saved_settings.get("outside_text_colab_server_url", "")
+                                        or saved_settings.get("outside_text_colab_cloudflare_url", "")
+                                        or saved_settings.get("outside_text_colab_tailscale_url", "")
+                                    )
+
+                                    with gr.Row(elem_classes=["colab-url-header"]):
+                                        with gr.Column(scale=8):
+                                            gr.Markdown(
+                                                "**Remote Inpainting Cluster**<br>"
+                                                "<span style='font-size:0.85em;color:var(--body-text-color-subdued);'>"
+                                                "Enter remote server URLs (one per line, e.g. <code>http://192.168.1.50:8000</code>, <code>https://xxxx.trycloudflare.com</code>)</span>"
+                                            )
+                                        with gr.Column(scale=2, elem_id="colab-header-controls"):
+                                            test_colab_connection_btn = gr.Button(
+                                                "Test Connection",
+                                                size="sm",
+                                                elem_id="test_colab_connection_btn",
+                                            )
+
                                     outside_text_colab_server_url = gr.Textbox(
                                         show_label=False,
-                                        value=saved_settings.get(
-                                            "outside_text_colab_server_url", ""
-                                        ),
-                                        lines=1,
-                                        placeholder="https://xxxx.trycloudflare.com",
+                                        value=_init_display_url,
+                                        lines=3,
+                                        max_lines=6,
+                                        placeholder="http://192.168.1.50:8000\nhttps://xxxx.trycloudflare.com",
                                         show_copy_button=False,
+                                        interactive=True,
                                         elem_id="outside_text_colab_server_url",
                                     )
+                                    from core.image.cluster_renderer import render_cluster_status_table
+                                    colab_connection_status = gr.HTML(
+                                        value=render_cluster_status_table(_init_display_url),
+                                        elem_id="colab_connection_status",
+                                    )
+                                    with gr.Accordion("GitHub Gist Auto-Sync", open=False, elem_id="gist_sync_accordion"):
+                                        with gr.Row():
+                                            outside_text_gist_id = gr.Textbox(
+                                                label="Gist ID",
+                                                value=saved_settings.get("outside_text_gist_id", ""),
+                                                placeholder="Gist ID or URL",
+                                                scale=5,
+                                                interactive=True,
+                                                elem_id="outside_text_gist_id",
+                                            )
+                                            outside_text_gist_github_token = gr.Textbox(
+                                                label="GitHub Token",
+                                                value=saved_settings.get("outside_text_gist_github_token", ""),
+                                                placeholder="Personal access token with gist scope",
+                                                type="password",
+                                                scale=5,
+                                                interactive=True,
+                                                elem_id="outside_text_gist_github_token",
+                                            )
+                                        with gr.Row():
+                                            outside_text_gist_sync_enabled = gr.Checkbox(
+                                                label="Auto-sync URL before translation",
+                                                value=saved_settings.get("outside_text_gist_sync_enabled", False),
+                                                scale=7,
+                                                interactive=True,
+                                                elem_id="outside_text_gist_sync_enabled",
+                                            )
+                                            gist_sync_now_btn = gr.Button(
+                                                "Sync Now",
+                                                size="sm",
+                                                scale=3,
+                                                elem_id="gist_sync_now_btn",
+                                            )
+                                        gist_sync_status = gr.HTML(
+                                            value="",
+                                            elem_id="gist_sync_status",
+                                        )
                                 outside_text_flux_residual_diff_threshold = gr.Slider(
                                     0.0,
                                     1.0,
@@ -2850,6 +2921,10 @@ def create_layout(
             batch_previous_context_image_count,
             batch_previous_context_text_count,
             manual_json_translation,
+            batch_chat_chunk_size,
+            outside_text_gist_sync_enabled,
+            outside_text_gist_id,
+            outside_text_gist_github_token,
         ]
 
         reset_outputs = [
@@ -3133,6 +3208,10 @@ def create_layout(
             batch_previous_context_image_count,
             batch_previous_context_text_count,
             manual_json_translation,
+            batch_chat_chunk_size,
+            outside_text_gist_sync_enabled,
+            outside_text_gist_id,
+            outside_text_gist_github_token,
             manual_txt_editor,
         ]
 
@@ -3277,6 +3356,10 @@ def create_layout(
             batch_previous_context_image_count,
             batch_previous_context_text_count,
             manual_json_translation,
+            batch_chat_chunk_size,
+            outside_text_gist_sync_enabled,
+            outside_text_gist_id,
+            outside_text_gist_github_token,
             batch_manual_txt_editor,
         ]
 
@@ -3420,7 +3503,9 @@ def create_layout(
                 )
                 if prov in ("OpenAI-Compatible", "OmniRoute", "9router")
                 else (
-                    utils.fetch_and_update_openrouter_models(ocr_method=ocr_method)
+                    utils.fetch_and_update_openrouter_models(
+                        ocr_method=ocr_method, silent=True
+                    )
                     if prov == "OpenRouter"
                     else (
                         utils.fetch_and_update_opencode_models(
@@ -3428,6 +3513,7 @@ def create_layout(
                             api_key=opencode_key,
                             force_refresh=True,
                             ocr_method=ocr_method,
+                            silent=True,
                         )
                         if prov == "OpenCode"
                         else gr.update()
@@ -3913,23 +3999,82 @@ def create_layout(
             queue=False,
         )
 
-        def _test_colab_connection_handler(url: str):
-            if not url or not url.strip():
-                return "<span style='color:#eab308;font-weight:600;font-size:13px;'>⚠️ Missing URL</span>"
+        def _test_colab_connection_handler(url: str, inpaint_method: str = "flux_klein_4b"):
+            from core.image.cluster_renderer import render_cluster_status_table
+            from core.image.remote_client import merge_cluster_urls, get_runtime_gist_urls
+            urls = merge_cluster_urls(url, get_runtime_gist_urls())
+            if not urls:
+                return render_cluster_status_table("")
             try:
-                from core.image.colab_client import ColabClientManager
-                client = ColabClientManager(server_url=url.strip())
-                ok, _ = client.test_connection()
-                if ok:
-                    return "<span style='color:#16a34a;font-weight:600;font-size:13px;'>✅ Connected</span>"
-                return "<span style='color:#dc2626;font-weight:600;font-size:13px;'>❌ Connection failed</span>"
-            except Exception:
-                return "<span style='color:#dc2626;font-weight:600;font-size:13px;'>❌ Connection failed</span>"
+                from core.image.remote_client import RemoteClientManager
+                client = RemoteClientManager(server_url="\n".join(urls))
+                ok, msg = client.test_connection(target_model=inpaint_method)
+
+                test_results = {}
+                lines = [line.strip() for line in msg.splitlines() if line.strip()]
+                for line in lines:
+                    for u in urls:
+                        clean_u_stem = u.replace("http://", "").replace("https://", "").rstrip("/")
+                        if clean_u_stem in line:
+                            is_online = "✅" in line or "online" in line.lower()
+                            detail = line.split(":", 1)[-1].strip() if ":" in line else line
+                            test_results[u] = (is_online, detail)
+                            break
+
+                if len(urls) == 1 and not test_results:
+                    test_results[urls[0]] = (ok, msg.replace("✅", "").replace("❌", "").strip())
+
+                return render_cluster_status_table(urls, test_results)
+            except Exception as e:
+                err_map = {u: (False, str(e)) for u in urls}
+                return render_cluster_status_table(urls, err_map)
 
         test_colab_connection_btn.click(
             fn=_test_colab_connection_handler,
+            inputs=[outside_text_colab_server_url, outside_text_inpainting_method],
+            outputs=[colab_connection_status],
+            queue=False,
+        )
+
+        outside_text_colab_server_url.change(
+            fn=lambda u: render_cluster_status_table(
+                __import__("core.image.remote_client", fromlist=["merge_cluster_urls"]).merge_cluster_urls(
+                    u, __import__("core.image.remote_client", fromlist=["get_runtime_gist_urls"]).get_runtime_gist_urls()
+                )
+            ),
             inputs=[outside_text_colab_server_url],
             outputs=[colab_connection_status],
+            queue=False,
+        )
+
+        def _on_gist_sync_click(gist_id: str, token: str, inpaint_method: str = "flux_klein_4b", current_url: str = ""):
+            import html
+            from core.services.gist_sync import fetch_gist_cloudflare_url
+            from core.image.cluster_renderer import parse_cluster_urls
+            from core.image.remote_client import set_runtime_gist_urls
+
+            ok, urls, err = fetch_gist_cloudflare_url(gist_id, token)
+            if not ok:
+                err_html = f"<div style='color:var(--color-error, #f43f5e);font-size:0.85em;margin-top:4px;'>Failed to sync: {err}</div>"
+                return gr.update(), err_html, gr.update()
+
+            parsed_gist = parse_cluster_urls(urls)
+            set_runtime_gist_urls(parsed_gist)
+
+            summary_urls = ", ".join(parsed_gist) if len(parsed_gist) <= 2 else f"{len(parsed_gist)} URLs"
+            succ_html = (
+                f"<div style='color:var(--color-success, #10b981);font-size:0.85em;margin-top:4px;'>"
+                f"Successfully synced: <code>{html.escape(summary_urls)}</code> (Active in cluster)</div>"
+            )
+            # Re-test connection for the combined cluster (textarea manual IPs + dynamic Gist workers)
+            status_html = _test_colab_connection_handler(current_url, inpaint_method)
+            # Retain the user's manual/persistent IPs in the textarea without modification
+            return gr.update(), succ_html, status_html
+
+        gist_sync_now_btn.click(
+            fn=_on_gist_sync_click,
+            inputs=[outside_text_gist_id, outside_text_gist_github_token, outside_text_inpainting_method, outside_text_colab_server_url],
+            outputs=[outside_text_colab_server_url, gist_sync_status, colab_connection_status],
             queue=False,
         )
 
@@ -4166,12 +4311,16 @@ def create_layout(
                 gr.update(visible=checked),
                 gr.update(visible=checked),
                 gr.update(visible=checked),
+                gr.update(visible=not checked),
+                gr.update(visible=not checked),
             ),
             inputs=[manual_json_translation],
             outputs=[
                 manual_txt_editor,
                 batch_manual_txt_editor,
                 batch_ai_assistant_accordion,
+                special_instructions,
+                batch_special_instructions,
             ],
             queue=False,
         )

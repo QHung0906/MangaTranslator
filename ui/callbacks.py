@@ -269,11 +269,19 @@ def _build_ui_state_from_args(args: tuple, is_batch: bool) -> UIConfigState:
         batch_previous_context_image_count_val,
         batch_previous_context_text_count_val,
         manual_json_translation_val,
+        batch_chat_chunk_size_val,
+        outside_text_gist_sync_enabled_val,
+        outside_text_gist_id_val,
+        outside_text_gist_github_token_val,
     ) = args
+
+    outside_mode = "unified"
+    ts_url = ""
+    cf_url = ""
 
     final_input_language = batch_input_language if is_batch else input_language
     final_output_language = batch_output_language if is_batch else output_language
-    final_font_pack = batch_font_dropdown if is_batch else font_dropdown
+    final_font_pack = batch_font_dropdown if (is_batch or batch_font_dropdown) else font_dropdown
     final_special_instructions = (
         batch_special_instructions_val if is_batch else special_instructions_val
     )
@@ -310,6 +318,12 @@ def _build_ui_state_from_args(args: tuple, is_batch: bool) -> UIConfigState:
                 else outside_text_cloudflare_accounts_val
             ),
             colab_server_url=outside_text_colab_server_url_val,
+            colab_mode=outside_mode,
+            colab_tailscale_url=ts_url,
+            colab_cloudflare_url=cf_url,
+            gist_sync_enabled=bool(outside_text_gist_sync_enabled_val),
+            gist_id=str(outside_text_gist_id_val or "").strip(),
+            gist_github_token=str(outside_text_gist_github_token_val or "").strip(),
             flux_low_vram=outside_text_flux_low_vram_val,
             flux_sdcpp_cache_mode=outside_text_flux_sdcpp_cache_mode_val,
             flux_sdcpp_diffusion_quant=outside_text_flux_sdcpp_diffusion_quant_val,
@@ -470,6 +484,7 @@ def _build_ui_state_from_args(args: tuple, is_batch: bool) -> UIConfigState:
         batch_retry_failed_once=bool(batch_retry_failed_once_val),
         batch_previous_context_image_count=int(batch_previous_context_image_count_val),
         batch_previous_context_text_count=int(batch_previous_context_text_count_val),
+        batch_chat_chunk_size=int(batch_chat_chunk_size_val if batch_chat_chunk_size_val is not None else 10),
     )
 
 
@@ -915,6 +930,32 @@ def handle_translate_click(
             target_device=target_device,
             is_batch=False,
         )
+
+        if (
+            ui_state.outside_text.enabled
+            and getattr(ui_state.outside_text, "flux_backend", None) == "remote_colab"
+            and getattr(ui_state.outside_text, "colab_server_url", None)
+        ):
+            try:
+                from core.image.remote_client import RemoteClientManager
+                if getattr(ui_state.outside_text, "gist_sync_enabled", False) and getattr(ui_state.outside_text, "gist_id", ""):
+                    try:
+                        from core.services.gist_sync import fetch_gist_cloudflare_url
+                        ok, g_urls, _ = fetch_gist_cloudflare_url(
+                            ui_state.outside_text.gist_id,
+                            ui_state.outside_text.gist_github_token,
+                            timeout=3.0,
+                        )
+                        if ok and g_urls:
+                            from core.image.remote_client import set_runtime_gist_urls, merge_cluster_urls
+                            set_runtime_gist_urls(g_urls.splitlines())
+                            merged = merge_cluster_urls(backend_config.outside_text.colab_server_url, g_urls)
+                            backend_config.outside_text.colab_server_url = "\n".join(merged)
+                    except Exception:
+                        pass
+                RemoteClientManager.trigger_background_preflight(backend_config.outside_text.colab_server_url)
+            except Exception:
+                pass
         
         # Check mismatch for manual txt
         if manual_txt_val and isinstance(manual_txt_val, str) and manual_txt_val.strip() and backend_config.translation.manual_json_translation:
@@ -1127,6 +1168,32 @@ def handle_batch_click(
             is_batch=True,
         )
         selected_font_pack_name = ui_state.batch_font_pack
+
+        if (
+            ui_state.outside_text.enabled
+            and getattr(ui_state.outside_text, "flux_backend", None) == "remote_colab"
+            and getattr(ui_state.outside_text, "colab_server_url", None)
+        ):
+            if getattr(ui_state.outside_text, "gist_sync_enabled", False) and getattr(ui_state.outside_text, "gist_id", ""):
+                try:
+                    from core.services.gist_sync import fetch_gist_cloudflare_url
+                    ok, g_urls, _ = fetch_gist_cloudflare_url(
+                        ui_state.outside_text.gist_id,
+                        ui_state.outside_text.gist_github_token,
+                        timeout=3.0,
+                    )
+                    if ok and g_urls:
+                        from core.image.remote_client import set_runtime_gist_urls, merge_cluster_urls
+                        set_runtime_gist_urls(g_urls.splitlines())
+                        merged = merge_cluster_urls(backend_config.outside_text.colab_server_url, g_urls)
+                        backend_config.outside_text.colab_server_url = "\n".join(merged)
+                except Exception:
+                    pass
+            try:
+                from core.image.remote_client import RemoteClientManager
+                RemoteClientManager.trigger_background_preflight(backend_config.outside_text.colab_server_url)
+            except Exception:
+                pass
 
         parsed_batch_translations: Optional[Dict[str, str]] = None
         if batch_manual_txt_val and isinstance(batch_manual_txt_val, str) and batch_manual_txt_val.strip() and backend_config.translation.manual_json_translation:
@@ -1464,7 +1531,15 @@ def handle_save_config_click(*args: Any) -> str:
         batch_previous_context_image_count_val,
         batch_previous_context_text_count_val,
         manual_json_translation_val,
+        batch_chat_chunk_size_val,
+        outside_text_gist_sync_enabled_val,
+        outside_text_gist_id_val,
+        outside_text_gist_github_token_val,
     ) = args
+
+    outside_mode = "unified"
+    ts_url = ""
+    cf_url = ""
     saved_settings = settings_manager.get_saved_settings()
     ui_state = UIConfigState(
         detection=UIDetectionSettings(
@@ -1491,6 +1566,12 @@ def handle_save_config_click(*args: Any) -> str:
             flux_backend=outside_text_flux_backend_val,
             cloudflare_accounts=outside_text_cloudflare_accounts_val,
             colab_server_url=outside_text_colab_server_url_val,
+            colab_mode=outside_mode,
+            colab_tailscale_url=ts_url,
+            colab_cloudflare_url=cf_url,
+            gist_sync_enabled=bool(outside_text_gist_sync_enabled_val),
+            gist_id=str(outside_text_gist_id_val or "").strip(),
+            gist_github_token=str(outside_text_gist_github_token_val or "").strip(),
             flux_low_vram=outside_text_flux_low_vram_val,
             flux_sdcpp_cache_mode=outside_text_flux_sdcpp_cache_mode_val,
             flux_sdcpp_diffusion_quant=outside_text_flux_sdcpp_diffusion_quant_val,
@@ -1649,13 +1730,15 @@ def handle_save_config_click(*args: Any) -> str:
         batch_retry_failed_once=bool(batch_retry_failed_once_val),
         batch_previous_context_image_count=int(batch_previous_context_image_count_val),
         batch_previous_context_text_count=int(batch_previous_context_text_count_val),
+        batch_chat_chunk_size=int(batch_chat_chunk_size_val if batch_chat_chunk_size_val is not None else 10),
     )
 
+    extra_saved = []
     if gem_key is not None:
         raw_lines = [l.strip() for l in str(gem_key).splitlines() if l.strip()]
         is_masked = len(raw_lines) > 0 and all(set(l) <= {"•", "*", "."} for l in raw_lines)
         if not is_masked:
-            from core.services.credentials import save_secure_api_keys, clear_secure_api_keys
+            from core.services.credentials import save_secure_api_keys, clear_secure_api_keys, get_secure_api_keys
             import re
 
             tokens = [
@@ -1663,30 +1746,107 @@ def handle_save_config_click(*args: Any) -> str:
                 for t in re.split(r"[\r\n,;]+", str(gem_key))
                 if t.strip() and not t.strip().startswith("#")
             ]
+            existing_keys = get_secure_api_keys("Google")
             if tokens:
-                save_secure_api_keys(tokens, "Google")
-            else:
+                clean_tokens = []
+                mask_idx = 0
+                for t in tokens:
+                    if set(t) <= {"•", "*", "."}:
+                        if mask_idx < len(existing_keys):
+                            clean_tokens.append(existing_keys[mask_idx])
+                            mask_idx += 1
+                    else:
+                        clean_tokens.append(t)
+                if clean_tokens and clean_tokens != existing_keys:
+                    save_secure_api_keys(clean_tokens, "Google")
+                    extra_saved.append(f"Google API keys ({len(clean_tokens)})")
+            elif existing_keys:
                 clear_secure_api_keys("Google")
+                extra_saved.append("Google API keys (cleared)")
             global BATCH_GEMINI_SESSION
             if BATCH_GEMINI_SESSION:
                 BATCH_GEMINI_SESSION.reload_keys()
+
+    if prov == "OmniRoute" and comp_key is not None:
+        raw_k = str(comp_key).strip()
+        from core.services.credentials import save_secure_api_keys, clear_secure_api_keys, get_secure_api_keys
+        existing_omni = get_secure_api_keys("OmniRoute")
+        current_k = existing_omni[0] if existing_omni else ""
+        if raw_k:
+            if raw_k != current_k:
+                save_secure_api_keys([raw_k], "OmniRoute")
+                extra_saved.append("OmniRoute API key")
+        elif current_k:
+            clear_secure_api_keys("OmniRoute")
+            extra_saved.append("OmniRoute API key (cleared)")
+    elif prov == "9router" and comp_key is not None:
+        raw_k = str(comp_key).strip()
+        from core.services.credentials import save_secure_api_keys, clear_secure_api_keys, get_secure_api_keys
+        existing_9r = get_secure_api_keys("9router")
+        current_k = existing_9r[0] if existing_9r else ""
+        if raw_k:
+            if raw_k != current_k:
+                save_secure_api_keys([raw_k], "9router")
+                extra_saved.append("9router API key")
+        elif current_k:
+            clear_secure_api_keys("9router")
+            extra_saved.append("9router API key (cleared)")
 
     if outside_text_cloudflare_accounts_val is not None:
         raw_cf = [l.strip() for l in str(outside_text_cloudflare_accounts_val).splitlines() if l.strip()]
         is_cf_masked = len(raw_cf) > 0 and all(set(l) <= {"•", "*", "."} for l in raw_cf)
         if not is_cf_masked:
-            from core.services.credentials import save_secure_cloudflare_accounts, clear_secure_cloudflare_accounts
+            from core.services.credentials import (
+                save_secure_cloudflare_accounts,
+                clear_secure_cloudflare_accounts,
+                get_secure_cloudflare_accounts,
+            )
+            existing_cf = get_secure_cloudflare_accounts()
+            existing_cf_str = "\n".join(existing_cf).strip() if isinstance(existing_cf, list) else str(existing_cf).strip()
+            new_cf_str = str(outside_text_cloudflare_accounts_val).strip()
             if raw_cf:
-                save_secure_cloudflare_accounts(str(outside_text_cloudflare_accounts_val))
-            else:
+                if new_cf_str != existing_cf_str:
+                    save_secure_cloudflare_accounts(str(outside_text_cloudflare_accounts_val))
+                    extra_saved.append("Cloudflare accounts")
+            elif existing_cf_str:
                 clear_secure_cloudflare_accounts()
+                extra_saved.append("Cloudflare accounts (cleared)")
 
     # Convert UI state to dictionary for saving
     settings_dict = ui_state.to_save_dict()
     settings_dict["google_api_key"] = ""
     settings_dict["outside_text_cloudflare_accounts"] = ""
+    settings_dict["omniroute_api_key"] = ""
+    settings_dict["ninerouter_api_key"] = ""
     settings_dict["send_full_page_context"] = bool(send_full_page_context_val)
     message = settings_manager.save_config(settings_dict)
+
+    if (
+        outside_text_flux_backend_val == "remote_colab"
+        and str(outside_text_colab_server_url_val or "").strip()
+        and str(outside_text_inpainting_method_val or "") in ("flux_klein_4b", "flux_klein_9b")
+    ):
+        def _sync_colab_model_async(server_url: str, target_model: str):
+            try:
+                from core.image.remote_client import RemoteClientManager
+                client = RemoteClientManager(server_url=server_url)
+                client.switch_model(target_model, timeout=60.0)
+            except Exception:
+                pass
+
+        import threading
+        threading.Thread(
+            target=_sync_colab_model_async,
+            args=(str(outside_text_colab_server_url_val).strip(), str(outside_text_inpainting_method_val)),
+            daemon=True,
+        ).start()
+
+    if extra_saved:
+        if message == "Saved changes: none":
+            message = f"Saved changes: {', '.join(extra_saved)}"
+        else:
+            message = f"{message}, {', '.join(extra_saved)}"
+
     return message
 
 
@@ -3157,6 +3317,8 @@ def handle_batch_chat_auto_translate_all(
                 "- Dịch sạch 100% sang tiếng Việt, TUYỆT ĐỐI KHÔNG để sót bất kỳ chữ Hán/Nhật/Hàn nào trong phần dịch (VD: 'Tâm ý', không được viết 'Tâm意'). Nếu nhân vật chêm tiếng Anh thì giữ nguyên tiếng Anh.\n"
                 "- GIỮ NGUYÊN hậu tố danh xưng tiếng Nhật (-san, -kun, -chan, -sama, -senpai, -dono...), danh xưng \"Sensei\" và tên riêng nhân vật, không tự ý dịch sang tiếng Việt.\n"
                 "- ĐỐI VỚI DÒNG [Bubble]: Tất cả lời thoại, từ tượng thanh, tiếng thở dâm, rên rỉ (kể cả tiếng Nhật như ビクッ, ん, あっ...) PHẢI ĐƯỢC DỊCH BÌNH THƯỜNG sang tiếng Việt giàu cảm xúc 18+, KHÔNG ĐƯỢC để trống.\n"
+        "- ĐỐI VỚI BÓNG THOẠI RÊN RỈ / VẼ KIỂU [Do_like_OSB]: Nếu dòng [Bubble] chứa từ tượng thanh (SFX), tiếng thở dâm, rên rỉ, chữ viết tay nghệ thuật cách điệu, hoặc chứa nhiều icon trái tim ♡, chèn tiền tố [Do_like_OSB] ngay trước [Bubble] (VD: [Do_like_OSB][Bubble] 1: ん…あっ♡ || *Ưm… a♡*).\n"
+                "- ĐỐI VỚI BÓNG THOẠI RÊN RỈ / VẼ KIỂU [Do_like_OSB]: Nếu dòng [Bubble] chứa từ tượng thanh (SFX), tiếng thở dâm, rên rỉ, chữ viết tay nghệ thuật cách điệu, hoặc chứa nhiều icon trái tim ♡, chèn tiền tố [Do_like_OSB] ngay trước [Bubble] (VD: [Do_like_OSB][Bubble] 1: ん…あっ♡ || *Ưm… a♡*).\n"
                 "- ĐỐI VỚI DÒNG [OSB]: Từ tượng thanh / cảm thán / rên rỉ tiếng Nhật ngoài nền tranh thì BỎ QUA, để trống sau dấu ||, KHÔNG dịch các từ này thành tiếng Việt.\n"
                 "- ĐỊNH DẠNG FONT CHỮ: Dùng *in nghiêng* cho từ tượng thanh, tiếng thở dâm, rên rỉ (*Chụt♡*, *Ưm...*); **in đậm** cho câu thét lớn quát tháo có dấu !! hoặc !?; ***vừa đậm vừa nghiêng*** cho tiếng hét lúc lên đỉnh cực khoái. Lời thoại trò chuyện bình thường KHÔNG bọc dấu * lung tung.\n"
                 "Định dạng trả về bắt buộc:\n"
@@ -3258,6 +3420,7 @@ def build_check_and_fix_prompt(problems: List[Dict[str, Any]]) -> str:
         "- BẮT BUỘC dịch sạch 100% chữ Hán/Nhật/Hàn, tuân thủ đúng bảng xưng hô, tiếng rên kéo dài viết dính liền.\n"
         "- GIỮ NGUYÊN hậu tố danh xưng tiếng Nhật (-san, -kun, -chan, -sama, -senpai, -dono...), danh xưng \"Sensei\" và tên riêng nhân vật, không tự ý dịch sang tiếng Việt.\n"
         "- ĐỐI VỚI DÒNG [Bubble]: Tất cả lời thoại, từ tượng thanh, tiếng thở dâm, rên rỉ (kể cả tiếng Nhật như ビクッ, ん, あっ...) PHẢI ĐƯỢC DỊCH BÌNH THƯỜNG sang tiếng Việt giàu cảm xúc 18+, KHÔNG ĐƯỢC để trống.\n"
+        "- ĐỐI VỚI BÓNG THOẠI RÊN RỈ / VẼ KIỂU [Do_like_OSB]: Nếu dòng [Bubble] chứa từ tượng thanh (SFX), tiếng thở dâm, rên rỉ, chữ viết tay nghệ thuật cách điệu, hoặc chứa nhiều icon trái tim ♡, chèn tiền tố [Do_like_OSB] ngay trước [Bubble] (VD: [Do_like_OSB][Bubble] 1: ん…あっ♡ || *Ưm… a♡*).\n"
         "- ĐỐI VỚI DÒNG [OSB]: Từ tượng thanh / cảm thán / rên rỉ tiếng Nhật ngoài nền tranh thì BỎ QUA, để trống sau dấu ||, KHÔNG dịch các từ này thành tiếng Việt.\n"
         "- ĐỊNH DẠNG FONT CHỮ: Dùng *in nghiêng* cho từ tượng thanh, tiếng thở dâm, rên rỉ (*Chụt♡*, *Ưm...*); **in đậm** cho câu thét lớn quát tháo có dấu !! hoặc !?; ***vừa đậm vừa nghiêng*** cho tiếng hét lúc lên đỉnh cực khoái. Lời thoại trò chuyện bình thường KHÔNG bọc dấu * lung tung.\n\n"
         "Định dạng trả về bắt buộc:\n"

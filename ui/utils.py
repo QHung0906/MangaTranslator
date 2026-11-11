@@ -1550,12 +1550,16 @@ def switch_settings_view(
 
 
 def fetch_and_update_openrouter_models(
-    ocr_method: str = "LLM", current_model: Optional[str] = None
+    ocr_method: str = "LLM",
+    current_model: Optional[str] = None,
+    silent: bool = False,
 ):
     """Fetches models from OpenRouter API and updates dropdown.
 
     Args:
         ocr_method: "LLM" for vision-capable models, "manga-ocr"/"paddleocr-vl-1.6" for text-only models
+        current_model: Optional model to preserve
+        silent: Whether to suppress UI warning popups on failure
     """
     verbose = get_saved_settings().get("verbose", False)
 
@@ -1573,10 +1577,16 @@ def fetch_and_update_openrouter_models(
                 f"Fetched {len(raw_models)} models from OpenRouter API", verbose=verbose
             )
         except requests.exceptions.RequestException as e:
-            gr.Warning(f"Failed to fetch OpenRouter models: {e}")
+            if not silent:
+                gr.Warning(f"Failed to fetch OpenRouter models: {e}")
+            else:
+                log_message(f"Silent fetch error OpenRouter: {e}", verbose=verbose)
             return gr.update(choices=[])
         except Exception as e:  # Catch other potential errors like JSON parsing
-            gr.Warning(f"Unexpected error fetching OpenRouter models: {e}")
+            if not silent:
+                gr.Warning(f"Unexpected error fetching OpenRouter models: {e}")
+            else:
+                log_message(f"Silent fetch error OpenRouter: {e}", verbose=verbose)
             return gr.update(choices=[])
     else:
         log_message(
@@ -1749,7 +1759,7 @@ def fetch_and_update_compatible_models(
         COMPATIBLE_MODEL_CACHE["url"] = url
         COMPATIBLE_MODEL_CACHE["models"] = fetched_models
         log_message(f"Fetched {len(fetched_models)} models from {url}", verbose=verbose)
-        if not fetched_models:
+        if not fetched_models and not silent:
             gr.Warning(
                 f"No models found at {fetch_url}. Check the URL and API key (if required)."
             )
@@ -1801,6 +1811,7 @@ def fetch_and_update_opencode_models(
     current_model: Optional[str] = None,
     force_refresh: bool = False,
     ocr_method: str = "LLM",
+    silent: bool = False,
 ):
     """Fetches models dynamically from the OpenCode Zen or Go endpoint.
 
@@ -1810,6 +1821,7 @@ def fetch_and_update_opencode_models(
         current_model: Currently selected model to preserve if present.
         force_refresh: If True, bypass cache and re-query endpoint.
         ocr_method: OCR method ("LLM" for vision-capable models, "manga-ocr"/"paddleocr-vl-1.6" for all models).
+        silent: Whether to suppress UI warning popups on failure.
     """
     verbose = get_saved_settings().get("verbose", False)
     is_go = "go" in (tier or "").lower()
@@ -1859,7 +1871,10 @@ def fetch_and_update_opencode_models(
                 verbose=verbose,
             )
         except Exception as e:
-            gr.Warning(f"Error fetching OpenCode models from {url}: {e}")
+            if not silent:
+                gr.Warning(f"Error fetching OpenCode models from {url}: {e}")
+            else:
+                log_message(f"Silent fetch error OpenCode: {e}", verbose=verbose)
             return gr.update(choices=[], value=None)
 
     if ocr_method == "LLM":
