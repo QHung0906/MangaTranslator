@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 from typing import List, Optional, Tuple
 
 import cv2
@@ -127,6 +128,14 @@ class OutsideTextDetector:
         if area_inner <= 0.0:
             return 0.0
         return self.box_intersection_area(box_inner, box_outer) / area_inner
+
+    def box_iou(self, box1, box2) -> float:
+        """IoU = intersection_area / union_area."""
+        inter = self.box_intersection_area(box1, box2)
+        if inter <= 0.0:
+            return 0.0
+        union = self.box_area(box1) + self.box_area(box2) - inter
+        return inter / union if union > 0.0 else 0.0
 
     def bubble_is_text_free_region(self, bubble_box, text_free_boxes) -> bool:
         """Return True if a bubble box is substantially the same as a text_free box.
@@ -282,6 +291,11 @@ class OutsideTextDetector:
         else:
             log_message("Running YOLO detection for speech bubbles...", verbose=verbose)
 
+            is_rtdetr = (
+                bubble_detector_model == "rtdetr"
+                or str(yolo_model_path).lower() == "rtdetr"
+                or (isinstance(yolo_model_path, Path) and "comic-text-and-bubble-detector" in str(yolo_model_path))
+            )
             sb_model_path = (
                 str(self.manager.model_paths[ModelType.YOLO_SPEECH_BUBBLE])
                 if yolo_model_path is None
@@ -296,20 +310,34 @@ class OutsideTextDetector:
                 log_message("Using cached Speech Bubble detections", verbose=verbose)
                 yolo_results, yolo_boxes = cached_sb
             else:
-                yolo_model = self.manager.load_yolo_speech_bubble(yolo_model_path)
-                yolo_results = yolo_model(
-                    image_cv,
-                    conf=confidence,
-                    device=self.device,
-                    verbose=False,
-                    imgsz=1600 if bubble_detector_model == "yolo_2" else 640,
-                    retina_masks=True,
-                )[0]
+                if is_rtdetr:
+                    yolo_model = self.manager.load_rtdetr_conjoined_bubble(verbose=verbose)
+                else:
+                    yolo_model = self.manager.load_yolo_speech_bubble(yolo_model_path)
+
+                sb_kwargs = {
+                    "conf": confidence,
+                    "device": self.device,
+                    "verbose": False,
+                    "imgsz": 1600 if bubble_detector_model == "yolo_2" else 640,
+                }
+                if not is_rtdetr:
+                    sb_kwargs["retina_masks"] = True
+                yolo_results = yolo_model(image_cv, **sb_kwargs)[0]
                 yolo_boxes = (
                     yolo_results.boxes.xyxy
                     if yolo_results.boxes is not None
                     else torch.tensor([])
                 )
+                if is_rtdetr and hasattr(yolo_model, "names") and yolo_boxes.nelement() > 0:
+                    bubble_id = None
+                    for cid, cname in yolo_model.names.items():
+                        if cname == "bubble":
+                            bubble_id = cid
+                            break
+                    if bubble_id is not None and yolo_results.boxes.cls is not None:
+                        keep_mask = (yolo_results.boxes.cls == bubble_id)
+                        yolo_boxes = yolo_boxes[keep_mask]
                 self.cache.set_yolo_detection(sb_cache_key, (yolo_results, yolo_boxes))
 
             num_yolo_boxes = len(yolo_boxes) if yolo_boxes.nelement() > 0 else 0
@@ -320,7 +348,7 @@ class OutsideTextDetector:
         # Secondary RT-DETR: run when text_free_only needs text_free boxes (none were
         # collected upstream) or when YOLO ran here (provided bubbles already include
         # RT-DETR output).
-        if (text_free_only and not text_free_boxes) or not provided_bubble_boxes:
+        if ((text_free_only and not text_free_boxes) or not provided_bubble_boxes) and not is_rtdetr:
             log_message(
                 "Running secondary RT-DETR to catch missed bubbles...", verbose=verbose
             )
@@ -416,7 +444,7 @@ class OutsideTextDetector:
                     always_print=True,
                 )
         else:
-            log_message("Running YOLO OSB Text...", always_print=True)
+            log_message("Running YOLO OSB Text...", verbose=verbose)
             try:
                 osbtext_model_path = str(
                     self.manager.model_paths[ModelType.YOLO_OSBTEXT]
@@ -487,6 +515,29 @@ class OutsideTextDetector:
                 if conf >= confidence:
                     base_results.append((box, float(conf)))
 
+        # Supplementary merge: if RT-DETR produced text_free_boxes, add those missed by Animetext YOLO
+        if text_free_boxes:
+            supplementary_added = 0
+            for tf_box in text_free_boxes:
+                coords = tf_box[:4]
+                tf_conf = float(tf_box[4]) if len(tf_box) >= 5 else 1.0
+                if tf_conf < confidence:
+                    continue
+                # Prioritize Animetext YOLO: if Animetext YOLO already detected this area, skip
+                already_covered = False
+                for existing_box, _ in base_results:
+                    if self.box_iou(coords, existing_box) > 0.3 or self.box_ioa(coords, existing_box) > 0.5:
+                        already_covered = True
+                        break
+                if not already_covered:
+                    base_results.append((np.array(coords, dtype=np.float32), tf_conf))
+                    supplementary_added += 1
+            if supplementary_added > 0:
+                log_message(
+                    f"Added {supplementary_added} supplementary OSB detections from RT-DETR (missed by Animetext YOLO)",
+                    always_print=True,
+                )
+
         final_results = list(base_results)
 
         log_message("Filtering out nested detections...", verbose=verbose)
@@ -547,7 +598,7 @@ class OutsideTextDetector:
             )
             found_count -= ignored_count
 
-        log_message(f"Found {found_count} outside text regions", always_print=True)
+        log_message(f"Found {found_count} outside text regions", verbose=verbose)
 
         return final_results
 

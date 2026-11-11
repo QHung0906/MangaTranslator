@@ -29,7 +29,7 @@ OSB_TEXT_CONTAIN_IOA_THRESHOLD = (
 OVERLAP_NUDGE_INSET_RATIO = 0.08  # Keep cut slightly inside the overlap-zone edges
 MIN_OVERLAP_SPLIT_SHARE = 0.08  # Minimum share of overlap zone kept by each child
 SYNTHETIC_CONJOINED_IOA_THRESHOLD = (
-    0.15  # Primary bbox overlap signaling a split conjoined bubble
+    0.035  # Primary bbox overlap signaling a split conjoined bubble
 )
 AXIS_DOMINANCE_RATIO = (
     3.0  # Center-offset ratio to classify a box pair as axis-aligned (~18° cone)
@@ -442,10 +442,21 @@ def _detect_overlapping_primaries(
             box_a = primary_boxes[idx_a].tolist()
             box_b = primary_boxes[idx_b].tolist()
 
-            if (
-                _calculate_ioa(box_a, box_b) > ioa_threshold
-                or _calculate_ioa(box_b, box_a) > ioa_threshold
-            ):
+            ioa_ab = _calculate_ioa(box_a, box_b)
+            ioa_ba = _calculate_ioa(box_b, box_a)
+            is_connected = ioa_ab > ioa_threshold or ioa_ba > ioa_threshold
+            if not is_connected:
+                ax1, ay1, ax2, ay2 = box_a
+                bx1, by1, bx2, by2 = box_b
+                h_overlap = min(ax2, bx2) - max(ax1, bx1)
+                v_overlap = min(ay2, by2) - max(ay1, by1)
+                min_w = min(ax2 - ax1, bx2 - bx1)
+                min_h = min(ay2 - ay1, by2 - by1)
+                seam_tol = 8.0
+                if h_overlap > 0.40 * min_w and (abs(ay2 - by1) <= seam_tol or abs(by2 - ay1) <= seam_tol):
+                    is_connected = True
+
+            if is_connected:
                 union(idx_a, idx_b)
                 has_overlap = True
 
@@ -1342,9 +1353,18 @@ def detect_speech_bubbles(
 
     model_manager = get_model_manager()
     cache = get_cache()
+    is_rtdetr_primary = (
+        bubble_detector_model == "rtdetr"
+        or str(model_path).lower() == "rtdetr"
+        or (isinstance(model_path, Path) and "comic-text-and-bubble-detector" in str(model_path))
+    )
     try:
-        primary_model = model_manager.load_yolo_speech_bubble(model_path)
-        log_message(f"Loaded primary YOLO model: {model_path}", verbose=verbose)
+        if is_rtdetr_primary:
+            primary_model = model_manager.load_rtdetr_conjoined_bubble(verbose=verbose)
+            log_message("Loaded primary RT-DETR model", verbose=verbose)
+        else:
+            primary_model = model_manager.load_yolo_speech_bubble(model_path)
+            log_message(f"Loaded primary YOLO model: {model_path}", verbose=verbose)
     except Exception as e:
         raise ModelError(f"Error loading primary model: {e}")
 
@@ -1356,14 +1376,15 @@ def detect_speech_bubbles(
         primary_results, primary_boxes = cached_yolo
     else:
         primary_imgsz = 1600 if bubble_detector_model == "yolo_2" else 640
-        primary_results = primary_model(
-            image_cv,
-            conf=confidence,
-            device=_device,
-            verbose=False,
-            imgsz=primary_imgsz,
-            retina_masks=True,
-        )[0]
+        primary_kwargs = {
+            "conf": confidence,
+            "device": _device,
+            "verbose": False,
+            "imgsz": primary_imgsz,
+        }
+        if not is_rtdetr_primary:
+            primary_kwargs["retina_masks"] = True
+        primary_results = primary_model(image_cv, **primary_kwargs)[0]
         primary_boxes = (
             primary_results.boxes.xyxy
             if primary_results.boxes is not None
@@ -1371,7 +1392,39 @@ def detect_speech_bubbles(
         )
         cache.set_yolo_detection(yolo_cache_key, (primary_results, primary_boxes))
 
-    primary_sources = [("primary", idx) for idx in range(len(primary_boxes))]
+    if is_rtdetr_primary and hasattr(primary_model, "names") and len(primary_boxes) > 0:
+        bubble_id = None
+        text_free_id = None
+        for cid, cname in primary_model.names.items():
+            if cname == "bubble":
+                bubble_id = cid
+            elif cname == "text_free":
+                text_free_id = cid
+
+        primary_cls = primary_results.boxes.cls
+        filtered_p_boxes = []
+        filtered_p_sources = []
+        for i, p_box in enumerate(primary_boxes):
+            cls_id = int(primary_cls[i]) if primary_cls is not None else -1
+            if text_free_id is not None and cls_id == text_free_id:
+                box_coords = p_box.tolist()
+                if primary_results.boxes.conf is not None and len(primary_results.boxes.conf) > i:
+                    conf_val = float(primary_results.boxes.conf[i].detach().cpu().item())
+                    box_coords.append(conf_val)
+                text_free_boxes.append(box_coords)
+                continue
+            if bubble_id is None or cls_id == bubble_id:
+                filtered_p_boxes.append(p_box)
+                filtered_p_sources.append(("primary", i))
+
+        primary_boxes = (
+            torch.stack(filtered_p_boxes)
+            if filtered_p_boxes
+            else primary_boxes[:0]
+        )
+        primary_sources = filtered_p_sources
+    else:
+        primary_sources = [("primary", idx) for idx in range(len(primary_boxes))]
 
     # Remove duplicate primary detections using IoU-based NMS
     if len(primary_boxes) > 1:
@@ -1410,7 +1463,7 @@ def detect_speech_bubbles(
     secondary_sources = []
     secondary_results = None
     use_sam = seg_model in ("sam2", "sam3")
-    if conjoined_detection:
+    if conjoined_detection and not is_rtdetr_primary:
         try:
             secondary_model = model_manager.load_rtdetr_conjoined_bubble()
             log_message(
@@ -1434,6 +1487,21 @@ def detect_speech_bubbles(
             secondary_sources = [
                 ("secondary", idx) for idx in range(len(secondary_boxes))
             ]
+
+            # Remove duplicate secondary detections using IoU-based NMS
+            if len(secondary_boxes) > 1 and secondary_results.boxes.conf is not None:
+                orig_sec_count = len(secondary_boxes)
+                secondary_boxes, keep_indices = _deduplicate_primary_boxes(
+                    secondary_boxes,
+                    secondary_results.boxes.conf,
+                    IOU_DUPLICATE_THRESHOLD,
+                )
+                secondary_sources = [secondary_sources[idx] for idx in keep_indices]
+                if len(secondary_boxes) < orig_sec_count:
+                    log_message(
+                        f"Removed {orig_sec_count - len(secondary_boxes)} duplicate secondary detections",
+                        verbose=verbose,
+                    )
 
             # Remove nested duplicate secondary detections
             if len(secondary_boxes) > 1:

@@ -1083,9 +1083,9 @@ class FluxKleinInpainter:
         self.colab_server_url = colab_server_url
         self.colab_client = None
         if self.backend == "remote_colab":
-            from core.image.colab_client import ColabClientManager
+            from core.image.remote_client import RemoteClientManager
 
-            self.colab_client = ColabClientManager(
+            self.colab_client = RemoteClientManager(
                 server_url=colab_server_url, verbose=verbose
             )
 

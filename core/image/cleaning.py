@@ -71,7 +71,9 @@ def _inpaint_colored_bubbles_with_coordinator(
 ) -> Image.Image:
     candidates = []
     for idx, bubble_info in enumerate(colored_bubbles):
-        mask_np = bubble_info["mask"]
+        mask_np = bubble_info.get("base_mask")
+        if mask_np is None:
+            mask_np = bubble_info["mask"]
         mask_bool = mask_np.astype(bool)
         context_bbox = expanded_mask_bbox(mask_bool, pil_working.size)
         candidates.append(
@@ -1066,6 +1068,7 @@ def clean_speech_bubbles(
                         "is_sam": is_sam_mask,
                         "inpainted": False,
                         "rotation_deg": rotation_deg,
+                        "do_like_osb": bool(detection.get("do_like_osb", False)),
                     }
                 )
                 log_message(
@@ -1073,14 +1076,36 @@ def clean_speech_bubbles(
                     verbose=verbose,
                 )
 
-        # Optional Flux inpainting for colored bubbles (text-only mask)
-        if inpaint_colored_bubbles and inpaint_method not in ("opencv", "none"):
+        # Optional Flux inpainting for colored bubbles or [Do_like_OSB] bubbles
+        has_do_like_osb = any(b.get("do_like_osb", False) for b in processed_bubbles)
+        if inpaint_method not in ("opencv", "none") or has_do_like_osb:
             colored_bubbles = [
-                b for b in processed_bubbles if b.get("is_colored", False)
+                b for b in processed_bubbles
+                if (inpaint_colored_bubbles and b.get("is_colored", False) and inpaint_method not in ("opencv", "none")) or b.get("do_like_osb", False)
             ]
-            if colored_bubbles:
+            if colored_bubbles and inpaint_method == "opencv":
                 log_message(
-                    f"Inpainting {len(colored_bubbles)} colored bubbles with Flux",
+                    f"Inpainting {len(colored_bubbles)} colored/do_like_osb bubbles with OpenCV (fast mode)",
+                    always_print=True,
+                )
+                for idx, bubble_info in enumerate(colored_bubbles):
+                    mask_np = bubble_info.get("base_mask")
+                    if mask_np is None:
+                        mask_np = bubble_info["mask"]
+                    b_color = bubble_info.get("color")
+                    if b_color is None:
+                        masked_px = cleaned_image[mask_np > 0]
+                        b_color = tuple(int(c) for c in np.median(masked_px, axis=0)) if len(masked_px) > 0 else (128, 128, 128)
+                    # Erode slightly to preserve sharp outer contour/border of leaf & bubble
+                    inner_mask = cv2.erode(mask_np.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=2)
+                    if np.any(inner_mask > 0):
+                        cleaned_image[inner_mask > 0] = b_color
+                    else:
+                        cleaned_image[mask_np > 0] = b_color
+                    bubble_info["inpainted"] = True
+            elif colored_bubbles:
+                log_message(
+                    f"Inpainting {len(colored_bubbles)} colored/do_like_osb bubbles with Flux",
                     always_print=True,
                 )
                 pil_working = Image.fromarray(
@@ -1093,14 +1118,18 @@ def clean_speech_bubbles(
                 )
                 temp_files = []
                 try:
-                    if inpaint_method in ("flux_klein_9b", "flux_klein_4b", "flux_dev", "sd_inpainting"):
+                    eff_method = inpaint_method
+                    if eff_method in ("opencv", "none"):
+                        eff_method = "flux_klein_4b"
+
+                    if eff_method in ("flux_klein_9b", "flux_klein_4b", "flux_dev", "sd_inpainting"):
                         backend = flux_backend
                         variant = {
                             "flux_klein_9b": "9b",
                             "flux_klein_4b": "4b",
                             "flux_dev": "dev",
                             "sd_inpainting": "sd_inpainting",
-                        }[inpaint_method]
+                        }[eff_method]
                         inpainter = FluxKleinInpainter(
                             variant=variant,
                             device=device,
@@ -1131,18 +1160,37 @@ def clean_speech_bubbles(
                             sdcpp_diffusion_quant=flux_sdcpp_diffusion_quant,
                             sdcpp_text_encoder_quant=flux_sdcpp_text_encoder_quant,
                         )
-                    if request_coordinator is not None and len(colored_bubbles) > 1:
+                    eff_coordinator = request_coordinator
+                    if eff_coordinator is None and len(colored_bubbles) > 1:
+                        auto_cap = 1
+                        if flux_backend == "remote_colab" and colab_server_url:
+                            from .remote_client import _GLOBAL_SERVER_CAPACITY
+                            colab_urls = [
+                                u.strip() for u in colab_server_url.replace(",", "\n").replace(";", "\n").splitlines()
+                                if u.strip().startswith("http")
+                            ]
+                            auto_cap = sum(_GLOBAL_SERVER_CAPACITY.get(u, 1) for u in colab_urls)
+                        elif flux_backend == "cloudflare" and cloudflare_accounts:
+                            auto_cap = max(1, len(cloudflare_accounts))
+
+                        if auto_cap > 1:
+                            from ..batch_coordinator import BatchRequestCoordinator
+                            eff_coordinator = BatchRequestCoordinator(max_requests=auto_cap)
+
+                    if eff_coordinator is not None and len(colored_bubbles) > 1:
                         pil_working = _inpaint_colored_bubbles_with_coordinator(
                             pil_working,
                             colored_bubbles,
                             inpainter,
                             base_seed,
                             verbose,
-                            request_coordinator,
+                            eff_coordinator,
                         )
                     else:
                         for idx, bubble_info in enumerate(colored_bubbles):
-                            mask_np = bubble_info["mask"]
+                            mask_np = bubble_info.get("base_mask")
+                            if mask_np is None:
+                                mask_np = bubble_info["mask"]
                             mask_bool = mask_np.astype(bool)
                             region_seed = (
                                 base_seed + idx if base_seed > 0 else base_seed

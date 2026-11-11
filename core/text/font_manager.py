@@ -39,6 +39,7 @@ class LRUCache:
 
 
 _font_data_cache = LRUCache(max_size=50)
+_sanitized_data_cache: dict[str, bytes] = {}
 _font_features_cache = LRUCache(max_size=50)
 _font_cmap_cache = LRUCache(max_size=50)
 _font_variants_cache: dict[str, dict[str, Path | None]] = {}
@@ -690,7 +691,7 @@ def find_font_variants(font_dir: str, verbose: bool = False) -> dict[str, Path |
 def sanitize_font_data(font_path: str, font_data: bytes) -> bytes:
     """
     Analyzes font data for known issues (bad UPM, corrupt kern table) and
-    returns a sanitized version of the font data.
+    returns a sanitized version of the font data. Uses in-memory cache.
 
     Args:
         font_path: Path to the font file (for logging purposes)
@@ -699,6 +700,10 @@ def sanitize_font_data(font_path: str, font_data: bytes) -> bytes:
     Returns:
         Sanitized font data bytes
     """
+    norm_path = os.path.abspath(os.path.normpath(str(font_path))) if font_path else ""
+    if norm_path and norm_path in _sanitized_data_cache:
+        return _sanitized_data_cache[norm_path]
+
     try:
         font_file = io.BytesIO(font_data)
         font = TTFont(font_file, fontNumber=0)
@@ -736,9 +741,13 @@ def sanitize_font_data(font_path: str, font_data: bytes) -> bytes:
         if data_was_modified:
             output_bytes = io.BytesIO()
             font.save(output_bytes)
-            return output_bytes.getvalue()
+            result = output_bytes.getvalue()
         else:
-            return font_data
+            result = font_data
+
+        if norm_path:
+            _sanitized_data_cache[norm_path] = result
+        return result
 
     except Exception as e:
         log_message(
@@ -761,14 +770,15 @@ def load_font_data(font_path: str) -> bytes:
     Raises:
         FontError: If font file cannot be loaded or is invalid
     """
-    font_data = _font_data_cache.get(font_path)
+    norm_path = os.path.abspath(os.path.normpath(str(font_path)))
+    font_data = _font_data_cache.get(norm_path)
     if font_data is None:
         try:
-            with open(font_path, "rb") as f:
+            with open(norm_path, "rb") as f:
                 original_font_data = f.read()
 
-            font_data = sanitize_font_data(font_path, original_font_data)
-            _font_data_cache.put(font_path, font_data)
+            font_data = sanitize_font_data(norm_path, original_font_data)
+            _font_data_cache.put(norm_path, font_data)
         except Exception as e:
             log_message(f"Font file read error: {e}", always_print=True)
             raise FontError(f"Failed to load font file: {font_path}") from e

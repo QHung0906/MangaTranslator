@@ -1955,7 +1955,7 @@ def finish_outside_text_work(
                     if inpainter is not None:
                         if getattr(inpainter, "backend", None) == "remote_colab" and getattr(inpainter, "colab_client", None):
                             inpainter.colab_client.ensure_checked()
-                            from core.image.colab_client import _SESSION_DEAD_SERVERS
+                            from core.image.remote_client import _SESSION_DEAD_SERVERS
                             alive_urls = [u for u in inpainter.colab_client.server_urls if u not in _SESSION_DEAD_SERVERS]
                             cluster_concurrency = max(1, len(alive_urls))
                         elif getattr(inpainter, "backend", None) == "cloudflare" and getattr(inpainter, "cf_client", None):

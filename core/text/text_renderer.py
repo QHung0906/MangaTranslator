@@ -52,6 +52,10 @@ def _should_try_auto_vertical_text(
     if not plain_text or is_rtl_script(plain_text):
         return False
 
+    # Latin & Vietnamese scripts should NOT be stacked character-by-character vertically
+    if any(('a' <= ch <= 'z') or ('A' <= ch <= 'Z') for ch in plain_text):
+        return False
+
     if "-" in plain_text:
         return False
 
@@ -267,15 +271,6 @@ def render_text_skia(
 
         eff_width = float(bubble_width)
         eff_height = float(bubble_height)
-        if rotation_deg and 2.0 < abs(rotation_deg) < 40.0:
-            rad = math.radians(abs(rotation_deg))
-            denom = math.cos(2.0 * rad)
-            if denom > 0.15:
-                w_candidate = (eff_width * math.cos(rad) - eff_height * math.sin(rad)) / denom
-                h_candidate = (eff_height * math.cos(rad) - eff_width * math.sin(rad)) / denom
-                if w_candidate > 15.0 and h_candidate > 15.0:
-                    eff_width = min(eff_width, w_candidate)
-                    eff_height = min(eff_height, h_candidate)
 
         base_pad = (
             float(config.padding_pixels)
@@ -355,8 +350,6 @@ def render_text_skia(
         )
         min_font = config.min_font_size
         max_font = config.max_font_size
-        if conjoined_neighbor_bboxes and not any(ch in layout_text for ch in ("!", "！")):
-            max_font = max(min_font, min(max_font, 26))
         if use_vertical_stack and config.vertical_font_size_mult != 1.0:
             min_font = max(1, int(round(min_font * config.vertical_font_size_mult)))
             max_font = max(1, int(round(max_font * config.vertical_font_size_mult)))
