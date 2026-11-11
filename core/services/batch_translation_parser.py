@@ -5,6 +5,32 @@ from typing import Any, Dict, List, Optional, Tuple
 def natural_sort_key(s: str) -> List[Any]:
     return [int(text) if text.isdigit() else text.lower() for text in re.split(r"(\d+)", s)]
 
+
+class ParsedLine(tuple):
+    """
+    3-tuple subclass (tag, idx, content) for backward compatibility,
+    carrying do_like_osb: bool.
+    """
+
+    def __new__(
+        cls,
+        tag: Optional[str],
+        idx: Optional[int],
+        content: str,
+        do_like_osb: bool = False,
+    ):
+        return super().__new__(cls, (tag, idx, content))
+
+    def __init__(
+        self,
+        tag: Optional[str],
+        idx: Optional[int],
+        content: str,
+        do_like_osb: bool = False,
+    ):
+        self.do_like_osb = do_like_osb
+
+
 def _clean_entry_content(
     content: str,
     tag: Optional[str] = None,
@@ -12,11 +38,15 @@ def _clean_entry_content(
 ) -> Tuple[Optional[str], str]:
     """
     Cleans entry content by stripping duplicate leading numbers ('1: ') and redundant
-    tags ([Bubble], [OSB]), returning (tag, clean_content).
+    tags ([Bubble], [OSB], [Do_like_OSB]), returning (tag, clean_content).
     """
     text = content.strip()
     current_tag = tag
     while True:
+        m_dosb = re.match(r"^\[\s*do_like_osb\s*\]\s*", text, re.IGNORECASE)
+        if m_dosb:
+            text = text[m_dosb.end():].strip()
+            continue
         m_tag = re.match(r"^\[(Bubble|OSB)\]\s*", text, re.IGNORECASE)
         if m_tag:
             if not current_tag:
@@ -29,28 +59,41 @@ def _clean_entry_content(
             rest = text[m_num.end():].strip()
             if (
                 (expected_idx is not None and num_val == expected_idx)
-                or re.match(r"^\[(Bubble|OSB)\]", rest, re.IGNORECASE)
+                or re.match(r"^\[(Bubble|OSB|Do_like_OSB)\]", rest, re.IGNORECASE)
                 or (current_tag is not None and (expected_idx is None or num_val == expected_idx))
             ):
                 text = rest
                 continue
+        m_i = re.match(r"^[iI]\s*:\s*", text)
+        if m_i:
+            text = text[m_i.end():].strip()
+            continue
         break
     if current_tag:
         current_tag = "OSB" if current_tag.upper() == "OSB" else "Bubble"
     return current_tag, text
 
 
-def parse_line_index_and_content(line: str) -> Tuple[Optional[str], Optional[int], str]:
+def parse_line_index_and_content(line: str) -> ParsedLine:
     """
-    Parses a dialogue line into (tag, index, content).
+    Parses a dialogue line into (tag, index, content) with do_like_osb flag.
     Handles all formats reliably:
+    - "[Do_like_OSB][Bubble] 1: content" or "[Do_like_OSB] [Bubble] 1: content"
     - "1: [Bubble] 1: content" or "1: [Bubble] content"
     - "[Bubble] 1: content" or "[OSB] 2: 22:32 ||"
     - "1: content"
     Does NOT swallow numbers that belong to content (e.g. '22:32').
     """
     text = line.strip()
-    
+
+    # Detect and isolate [Do_like_OSB]
+    do_like_osb = False
+    m_dosb = re.search(r"\[\s*do_like_osb\s*\]", text, re.IGNORECASE)
+    if m_dosb:
+        do_like_osb = True
+        text = text[:m_dosb.start()] + text[m_dosb.end():]
+        text = text.strip()
+
     # 1. Outer index followed by tag: "1: [Bubble] 1: content" or "1: [Bubble] content"
     m = re.match(
         r"^(?P<outer_idx>\d+)\s*:\s*\[(?P<tag>Bubble|OSB)\]\s*(?:(?P<inner_idx>\d+)\s*:\s*)?(?P<content>.*)$",
@@ -61,7 +104,7 @@ def parse_line_index_and_content(line: str) -> Tuple[Optional[str], Optional[int
         tag = "OSB" if m.group("tag").upper() == "OSB" else "Bubble"
         idx = int(m.group("inner_idx") or m.group("outer_idx"))
         _, clean = _clean_entry_content(m.group("content"), tag, expected_idx=idx)
-        return tag, idx, clean
+        return ParsedLine(tag, idx, clean, do_like_osb=do_like_osb)
 
     # 2. Tag followed by index: "[Bubble] 1: content" or "[OSB] 2: 22:32 ||"
     m = re.match(
@@ -73,16 +116,16 @@ def parse_line_index_and_content(line: str) -> Tuple[Optional[str], Optional[int
         tag = "OSB" if m.group("tag").upper() == "OSB" else "Bubble"
         idx = int(m.group("idx"))
         _, clean = _clean_entry_content(m.group("content"), tag, expected_idx=idx)
-        return tag, idx, clean
+        return ParsedLine(tag, idx, clean, do_like_osb=do_like_osb)
 
     # 3. Simple index: "1: content"
     m = re.match(r"^(?P<idx>\d+)\s*:\s*(?P<content>.*)$", text)
     if m:
         idx = int(m.group("idx"))
         tag, clean = _clean_entry_content(m.group("content"), None, expected_idx=idx)
-        return tag, idx, clean
+        return ParsedLine(tag, idx, clean, do_like_osb=do_like_osb)
 
-    return None, None, text
+    return ParsedLine(None, None, text, do_like_osb=do_like_osb)
 
 
 def parse_chat_response_to_batch_manual(
@@ -105,7 +148,7 @@ def parse_chat_response_to_batch_manual(
         Consolidated and updated batch manual translation text.
     """
     # First, parse existing manual translations into structured dict
-    file_translations: Dict[str, Dict[int, Tuple[Optional[str], str]]] = {}
+    file_translations: Dict[str, Dict[int, Tuple[Optional[str], str, bool]]] = {}
     
     def _parse_lines_into_dict(text: str):
         current_file = None
@@ -125,19 +168,21 @@ def parse_chat_response_to_batch_manual(
                     file_translations[current_file] = {}
                 continue
 
-            tag, idx, content = parse_line_index_and_content(line)
+            res = parse_line_index_and_content(line)
+            tag, idx, content = res
+            do_like = getattr(res, "do_like_osb", False)
             if idx is not None and current_file:
-                file_translations[current_file][idx] = (tag, content)
+                file_translations[current_file][idx] = (tag, content, do_like)
 
     # First, record existing tags from existing manual txt
-    existing_tags: Dict[str, Dict[int, str]] = {}
+    existing_tags: Dict[str, Dict[int, Tuple[Optional[str], bool]]] = {}
     if existing_batch_manual_txt:
         _parse_lines_into_dict(existing_batch_manual_txt)
         for f_name, entries in file_translations.items():
             existing_tags[f_name] = {}
-            for idx, (t, _) in entries.items():
+            for idx, (t, _, do_like) in entries.items():
                 if t:
-                    existing_tags[f_name][idx] = t
+                    existing_tags[f_name][idx] = (t, do_like)
 
     # Parse chat text and merge
     def _parse_chat_lines_into_dict(text: str):
@@ -158,11 +203,16 @@ def parse_chat_response_to_batch_manual(
                     file_translations[current_file] = {}
                 continue
 
-            tag, idx, content = parse_line_index_and_content(line)
+            res = parse_line_index_and_content(line)
+            tag, idx, content = res
+            do_like = getattr(res, "do_like_osb", False)
             if idx is not None and current_file:
-                if not tag and current_file in existing_tags and idx in existing_tags[current_file]:
-                    tag = existing_tags[current_file][idx]
-                file_translations[current_file][idx] = (tag, content)
+                if current_file in existing_tags and idx in existing_tags[current_file]:
+                    prev_t, prev_do_like = existing_tags[current_file][idx]
+                    if not tag:
+                        tag = prev_t
+                    do_like = do_like or prev_do_like
+                file_translations[current_file][idx] = (tag, content, do_like)
 
     _parse_chat_lines_into_dict(chat_text)
 
@@ -172,13 +222,20 @@ def parse_chat_response_to_batch_manual(
         lines = [f"{f_name}:"]
         items = file_translations[f_name]
         for idx in sorted(items.keys()):
-            tag, content = items[idx]
-            if not tag and f_name in existing_tags and idx in existing_tags[f_name]:
-                tag = existing_tags[f_name][idx]
+            entry = items[idx]
+            tag = entry[0]
+            content = entry[1]
+            do_like = entry[2] if len(entry) > 2 else False
+            if f_name in existing_tags and idx in existing_tags[f_name]:
+                prev_t, prev_do_like = existing_tags[f_name][idx]
+                if not tag:
+                    tag = prev_t
+                do_like = do_like or prev_do_like
+            prefix = "[Do_like_OSB]" if do_like else ""
             if tag:
-                lines.append(f"[{tag}] {idx}: {content}")
+                lines.append(f"{prefix}[{tag}] {idx}: {content}")
             else:
-                lines.append(f"{idx}: {content}")
+                lines.append(f"{prefix}{idx}: {content}")
         result_blocks.append("\n".join(lines))
 
     return "\n\n".join(result_blocks)

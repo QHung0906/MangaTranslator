@@ -181,7 +181,7 @@ Your sole purpose is to accurately transcribe the original text from a series of
 ## OUTPUT SCHEMA
 - You must return your response as a single numbered list with exactly one line per input image.
 - The numbering must correspond to the input image order (1, 2, 3...).
-- The format must be `i: <transcribed {lang_label}text>` where `i` is the input image number.
+- The format must be `<number>: <transcribed {lang_label}text>`.
 - Do not include section headers, explanations, internal thoughts, or any extra formatting anywhere in your response.
 """  # noqa
 
@@ -287,6 +287,7 @@ def _build_system_prompt_translation(
   - **Narration:** Translate neutrally without special styling.
   - **Audible SFX:** Translate physical sounds (Giongo) as standard onomatopoeia.
   - **Mimetic FX:** Translate atmospheric text (Gitaigo) or silent actions as descriptive verbs or adjectives. Do not add a period at the end.
+  - **Stylized & Moan Speech Bubbles ([Do_like_OSB]):** If an input contains audible onomatopoeia, heavy moans/groans, hand-drawn stylized characters, or hearts (e.g. Ahh, Mmm, Churu, ♡...), prefix the translation output with `[Do_like_OSB]`. Example: `[Do_like_OSB] <translated text>`.
 {edge_cases}{previous_context_rule}
 """  # noqa
 
@@ -312,7 +313,7 @@ You must use the following markdown-style markers to convey emphasis:
 - You must return your response as a single numbered list with exactly one line per input image.
 - The numbering must correspond to the input image order (1, 2, 3...).
 - For each item, provide both transcription and translation in the format:
-  `i: <transcribed text> || <translated {output_language} text>` where `i` is the input image number.
+  `<number>: <transcribed text> || <translated {output_language} text>`.
 - Do not include section headers, explanations, internal thoughts, or any extra formatting anywhere in your response.
 """
     elif mode == "two-step":
@@ -320,7 +321,7 @@ You must use the following markdown-style markers to convey emphasis:
 ## OUTPUT SCHEMA
 - You must return your response as a single numbered list with exactly one line per input text.
 - The numbering must correspond to the input order (1, 2, 3...).
-- The format must be `i: <translated {output_language} text>` where `i` is the input text number.
+- The format must be `<number>: <translated {output_language} text>`.
 - Do not include section headers, explanations, internal thoughts, or any extra formatting anywhere in your response.
 """  # noqa
     else:
@@ -1374,7 +1375,7 @@ def _parse_llm_response_unified(
             try:
                 num = int(num_str)
                 if 1 <= num <= total_elements:
-                    result_dict[num] = text.strip()
+                    result_dict[num] = re.sub(r"^(?:[iI]\s*:\s*|\d+\s*:\s*)+", "", text.strip()).strip()
             except ValueError:
                 continue
 
@@ -1455,6 +1456,39 @@ def _format_ocr_results(
             f"Raw OCR output:\n---\n{chr(10).join(log_lines)}\n---",
             verbose=verbose,
         )
+
+
+def _is_bubble_ocr_failed(text: Optional[str]) -> bool:
+    """Check if an OCR result or bubble translation represents a failed extraction."""
+    if not text or not str(text).strip():
+        return True
+    cleaned = str(text).strip()
+    upper = cleaned.upper()
+    if upper in (
+        "[OCR FAILED]",
+        "OCR FAILED",
+        "[OCR_FAILED]",
+        "[NO TEXT]",
+        "NO TEXT",
+        "[NO TRANSLATION]",
+        "[TRANSLATION FAILED]",
+        "[EMPTY RESPONSE / NO CONTENT]",
+        "[EMPTY RESPONSE]",
+    ):
+        return True
+    if cleaned.startswith(("[Translation Error", "API Error", "[Translation failed")):
+        return True
+    if re.search(r"\[.*?(?:OCR failed|Missing item|Parse error|API failed).*?\]", cleaned, re.IGNORECASE):
+        return True
+    return False
+
+
+def _calculate_ocr_failure_rate(texts: List[str]) -> float:
+    """Calculate the ratio of failed bubbles in a list of OCR/translation texts."""
+    if not texts:
+        return 0.0
+    failed_count = sum(1 for t in texts if _is_bubble_ocr_failed(t))
+    return failed_count / len(texts)
 
 
 def _check_ocr_failure(texts: List[str], provider: Optional[str] = None) -> bool:
@@ -2032,6 +2066,24 @@ Apply your OCR transcription rules to each image provided.{special_instructions_
             prompt_cache_key=session_prompt_cache_key,
         )
 
+        if (input_language or "").strip().lower() == "japanese":
+            fallback_threshold = getattr(config, "ocr_fallback_threshold", 0.30)
+            failure_rate = _calculate_ocr_failure_rate(extracted_texts)
+            if failure_rate > fallback_threshold:
+                failed_count = sum(1 for t in extracted_texts if _is_bubble_ocr_failed(t))
+                log_message(
+                    f"[OCR Fallback] LLM OCR failed on {failed_count}/{total_elements} bubbles "
+                    f"({failure_rate:.1%} > {fallback_threshold:.0%}). Falling back to manga-ocr for this page...",
+                    always_print=True,
+                )
+                manga_ocr_texts = _perform_manga_ocr(
+                    images_b64,
+                    bubble_metadata,
+                    debug,
+                )
+                if manga_ocr_texts and len(manga_ocr_texts) == total_elements:
+                    extracted_texts = manga_ocr_texts
+
     log_message("Starting translation step", verbose=debug)
 
     formatted_texts = []
@@ -2456,6 +2508,20 @@ For each image, you must perform two steps:
                     for l in raw_lines
                 ):
                     one_step_failed = True
+                elif raw_lines:
+                    fallback_threshold = getattr(config, "ocr_fallback_threshold", 0.30)
+                    tentative_failures = 0
+                    for line in raw_lines:
+                        if "||" in line:
+                            parts = line.split("||", 1)
+                            orig_part = parts[0].strip()
+                            trans_part = parts[1].strip()
+                            if _is_bubble_ocr_failed(orig_part) or _is_bubble_ocr_failed(trans_part):
+                                tentative_failures += 1
+                        elif _is_bubble_ocr_failed(line):
+                            tentative_failures += 1
+                    if (tentative_failures / total_elements) > fallback_threshold:
+                        one_step_failed = True
             except Exception as e:
                 log_message(
                     f"One-step translation encountered error ({e}); falling back to two-step mode for this page",
@@ -2464,12 +2530,23 @@ For each image, you must perform two steps:
                 one_step_failed = True
 
             if one_step_failed:
-                log_message(
-                    "One-step translation failed or returned incomplete response; automatically falling back to two-step mode for this page",
-                    always_print=True,
-                )
+                fallback_config = config
+                if (input_language or "").strip().lower() == "japanese":
+                    from dataclasses import replace
+                    fallback_config = replace(config, ocr_method="manga-ocr")
+                    log_message(
+                        "[OCR Fallback] One-step translation failed or exceeded failure threshold; "
+                        "falling back to manga-ocr two-step mode for this page",
+                        always_print=True,
+                    )
+                else:
+                    log_message(
+                        "One-step translation failed or returned incomplete response; "
+                        "automatically falling back to two-step mode for this page",
+                        always_print=True,
+                    )
                 return _run_two_step_translation(
-                    config=config,
+                    config=fallback_config,
                     images_b64=images_b64,
                     mime_types=mime_types,
                     bubble_metadata=bubble_metadata,
@@ -2510,7 +2587,7 @@ For each image, you must perform two steps:
                             if "||" in sl:
                                 parts = sl.split("||", 1)
                                 if parts[0].strip():
-                                    sub_ocrs.append(parts[0].strip())
+                                    sub_ocrs.append(re.sub(r"^(?:[iI]\s*:\s*|\d+\s*:\s*)+", "", parts[0].strip()).strip())
                                 if parts[1].strip():
                                     sub_trans.append(parts[1].strip())
                                 seen_pipe = True
@@ -2526,7 +2603,7 @@ For each image, you must perform two steps:
                         translations.append("\n".join(clean_trans))
                     else:
                         parts = line.split("||", 1)
-                        ocr_texts.append(parts[0].strip())
+                        ocr_texts.append(re.sub(r"^(?:[iI]\s*:\s*|\d+\s*:\s*)+", "", parts[0].strip()).strip())
                         clean_t = re.sub(r"\n\s*[-=_~`*]{3,}\s*$", "", parts[1].strip()).strip()
                         translations.append(clean_t)
                 else:

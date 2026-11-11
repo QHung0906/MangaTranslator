@@ -682,6 +682,47 @@ def translate_and_render(
     device = config.device
     previous_context_images = previous_context_images or []
     previous_context_texts = previous_context_texts or []
+
+    if getattr(config, "request_coordinator", None) is None:
+        colab_raw = getattr(config.outside_text, "colab_server_url", "") or ""
+        cleaned_colab = colab_raw.replace(",", "\n").replace(";", "\n")
+        colab_urls = [
+            line.strip()
+            for line in cleaned_colab.splitlines()
+            if line.strip().startswith("http")
+        ]
+        if getattr(config.outside_text, "flux_backend", None) == "remote_colab":
+            from core.image.remote_client import _SESSION_DEAD_SERVERS, _GLOBAL_SERVER_CAPACITY
+            alive_colab = [u for u in colab_urls if u not in _SESSION_DEAD_SERVERS]
+            target_colab = alive_colab if alive_colab else colab_urls
+            # Probe any unknown colab URLs quickly to populate capacity cache if missing
+            for u in target_colab:
+                if u not in _GLOBAL_SERVER_CAPACITY:
+                    try:
+                        import requests
+                        r = requests.get(f"{u}/health", timeout=1.2)
+                        if r.status_code == 200:
+                            d = r.json()
+                            num_g = d.get("server_capacity") or len(d.get("gpus", {}))
+                            if num_g < 1:
+                                num_g = 2 if ("2x" in d.get("server", "").lower() or "x2" in str(d.get("gpu", "")).lower()) else 1
+                            _GLOBAL_SERVER_CAPACITY[u] = max(1, num_g)
+                    except Exception:
+                        pass
+            effective_colab = sum(_GLOBAL_SERVER_CAPACITY.get(u, 1) for u in target_colab)
+        else:
+            effective_colab = len(colab_urls)
+
+        cf_accounts = getattr(config.outside_text, "cloudflare_accounts", None) or []
+        num_remote_servers = max(effective_colab, len(cf_accounts))
+
+        if getattr(config, "batch_parallel_within_pages", False) or num_remote_servers >= 2:
+            workers = max(num_remote_servers, 1)
+            config.request_coordinator = BatchRequestCoordinator(
+                max_requests=workers,
+                cancellation_manager=cancellation_manager,
+            )
+
     config.translation.request_coordinator = getattr(
         config, "request_coordinator", None
     )
@@ -694,13 +735,17 @@ def translate_and_render(
 
     # Trigger non-blocking background check for remote Colab inpainting servers during Detect/OCR
     if (
-        config.outside_text.enabled
+        (config.outside_text.enabled or config.cleaning.inpaint_colored_bubbles)
         and getattr(config.outside_text, "flux_backend", None) == "remote_colab"
         and getattr(config.outside_text, "colab_server_url", None)
     ):
         try:
-            from core.image.colab_client import ColabClientManager
-            ColabClientManager.trigger_background_preflight(config.outside_text.colab_server_url)
+            from core.image.remote_client import RemoteClientManager
+            RemoteClientManager.trigger_background_preflight(
+                config.outside_text.colab_server_url,
+                coordinator=getattr(config, "request_coordinator", None),
+                config=config,
+            )
         except Exception:
             pass
 
@@ -985,6 +1030,7 @@ def translate_and_render(
         _skipped_bboxes = set()
         _manual_txt_map = {}
         _manual_txt_done = False
+        _do_like_osb_bboxes = set()
         
         if config.translation.manual_json_translation:
             _path_hash = hashlib.md5(Path(image_path).name.encode('utf-8')).hexdigest()
@@ -1002,16 +1048,26 @@ def translate_and_render(
                     from core.services.batch_translation_parser import parse_line_index_and_content
 
                     _current_idx = None
+                    _do_like_osb_bboxes = set()
+                    _do_like_osb_indices = set()
                     for _line in _manual_in_memory.splitlines():
                         _line = _line.strip()
                         if not _line:
                             continue
-                        _tag, _idx, _clean = parse_line_index_and_content(_line)
+                        res = parse_line_index_and_content(_line)
+                        _tag, _idx, _clean = res
+                        _do_like_osb = getattr(res, "do_like_osb", False)
                         if _idx is not None:
                             _current_idx = _idx
+                            if _do_like_osb:
+                                _do_like_osb_indices.add(_idx)
+                                _mb = _meta_map.get(_idx, {}).get("bbox")
+                                if _mb and len(_mb) == 4:
+                                    _do_like_osb_bboxes.add(tuple(int(round(v)) for v in _mb))
+
                             if "||" in _clean:
                                 _parts = _clean.split("||", 1)
-                                _content = _parts[0].strip()
+                                _content = re.sub(r"^(?:[iI]\s*:\s*|\d+\s*:\s*)+", "", _parts[0].strip()).strip()
                                 _trans = _parts[1].strip()
                             else:
                                 _content = _clean.strip()
@@ -1021,11 +1077,12 @@ def translate_and_render(
                                 else:
                                     _trans = _content
 
-                            _manual_txt_map[_idx] = _trans
+                            _clean_trans = re.sub(r"\[\s*do_like_osb\s*\]\s*", "", _trans, flags=re.IGNORECASE).strip()
+                            _manual_txt_map[_idx] = _clean_trans
 
                             _is_skip_text = (
-                                not _trans
-                                or _trans.strip() in (
+                                not _clean_trans
+                                or _clean_trans.strip() in (
                                     "[OCR FAILED]",
                                     "[TRANSLATION FAILED]",
                                     "[NO TRANSLATION]",
@@ -1044,15 +1101,45 @@ def translate_and_render(
                             else:
                                 _extra = _line.strip()
                             if _extra:
+                                _clean_extra = re.sub(r"\[\s*do_like_osb\s*\]\s*", "", _extra, flags=re.IGNORECASE).strip()
                                 if _manual_txt_map.get(_current_idx):
-                                    _manual_txt_map[_current_idx] += "\n" + _extra
+                                    _manual_txt_map[_current_idx] += "\n" + _clean_extra
                                 else:
-                                    _manual_txt_map[_current_idx] = _extra
+                                    _manual_txt_map[_current_idx] = _clean_extra
 
-                    log_message(f"[Manual TXT] Đã tải {len(_manual_txt_map)} bản dịch từ bộ nhớ. Bỏ qua redraw cho {len(_skipped_bboxes)} bong bóng.", always_print=True)
+                    log_message(f"[Manual TXT] Đã tải {len(_manual_txt_map)} bản dịch từ bộ nhớ. Bỏ qua redraw cho {len(_skipped_bboxes)} bong bóng. Cờ Do_like_OSB: {len(_do_like_osb_bboxes)} bbox.", always_print=True)
                     _manual_txt_done = True
                 except Exception as _je:
                     raise TranslationError(f"[Manual TXT] Lỗi xử lý bản dịch từ bộ nhớ: {_je}")
+
+        def _match_bbox(b_box, target_bboxes):
+            bx1, by1, bx2, by2 = b_box
+            for tx1, ty1, tx2, ty2 in target_bboxes:
+                if abs(bx1 - tx1) <= 3 and abs(by1 - ty1) <= 3 and abs(bx2 - tx2) <= 3 and abs(by2 - ty2) <= 3:
+                    return True
+                # IoU check
+                inter_x1 = max(bx1, tx1)
+                inter_y1 = max(by1, ty1)
+                inter_x2 = min(bx2, tx2)
+                inter_y2 = min(by2, ty2)
+                if inter_x2 > inter_x1 and inter_y2 > inter_y1:
+                    inter_area = (inter_x2 - inter_x1) * (inter_y2 - inter_y1)
+                    area_b = (bx2 - bx1) * (by2 - by1)
+                    area_t = (tx2 - tx1) * (ty2 - ty1)
+                    union = area_b + area_t - inter_area
+                    if union > 0 and (inter_area / union) >= 0.7:
+                        return True
+            return False
+
+        if _do_like_osb_bboxes:
+            for b in bubble_data:
+                _b_bbox = tuple(int(round(v)) for v in b.get("bbox", []))
+                if len(_b_bbox) == 4 and _match_bbox(_b_bbox, _do_like_osb_bboxes):
+                    b["do_like_osb"] = True
+                    log_message(
+                        f"[Do_like_OSB] Gán cờ do_like_osb=True cho bubble {_b_bbox}",
+                        always_print=True,
+                    )
 
         def _is_skipped(b):
             _b_bbox = [int(round(v)) for v in b.get("bbox", [])]
@@ -1533,15 +1620,21 @@ def translate_and_render(
                         _meta_entries = []
                         for _i, _bubble in enumerate(sorted_bubble_data):
                             _bbox = [int(round(v)) for v in _bubble.get("bbox", [0, 0, 0, 0])]
-                            _clean_ocr = " ".join(_api_ocr_texts[_i].splitlines())
+                            _clean_ocr = re.sub(r"^(?:[iI]\s*:\s*|\d+\s*:\s*)+", "", " ".join(_api_ocr_texts[_i].splitlines()).strip()).strip()
                             _is_osb = _bubble.get("is_outside_text", False)
                             _tag = "[OSB]" if _is_osb else "[Bubble]"
-                            _line_str = f"{_tag} {_i + 1}: {_clean_ocr} || {_api_translations[_i]}"
+                            _trans_i = _api_translations[_i]
+                            _has_dosb = bool(re.search(r"\[\s*do_like_osb\s*\]", _trans_i, re.IGNORECASE))
+                            if _has_dosb:
+                                _clean_trans_i = re.sub(r"\[\s*do_like_osb\s*\]\s*", "", _trans_i, flags=re.IGNORECASE).strip()
+                                _line_str = f"[Do_like_OSB]{_tag} {_i + 1}: {_clean_ocr} || {_clean_trans_i}"
+                            else:
+                                _line_str = f"{_tag} {_i + 1}: {_clean_ocr} || {_trans_i}"
                             _txt_lines.append(_line_str)
                             _meta_entries.append({
                                 "index": _i + 1,
                                 "bbox": _bbox,
-                                "original": _api_ocr_texts[_i]
+                                "original": _clean_ocr
                             })
 
                         # Save Meta
@@ -1783,7 +1876,7 @@ def translate_and_render(
 
                 # Render Translations
                 bubble_render_info_map = {
-                    tuple(info["bbox"]): {
+                    tuple(int(round(v)) for v in info["bbox"]): {
                         "color": info["color"],
                         "mask": info.get("mask"),
                         "base_mask": info.get("base_mask"),
@@ -1792,10 +1885,21 @@ def translate_and_render(
                         "text_bbox": info.get("text_bbox"),
                         "text_color_bgr": info.get("text_color_bgr"),
                         "rotation_deg": info.get("rotation_deg", 0.0),
+                        "inpainted": bool(info.get("inpainted", False)),
+                        "do_like_osb": bool(info.get("do_like_osb", False)),
                     }
                     for info in processed_bubbles_info
                     if "bbox" in info and "color" in info and "mask" in info
                 }
+
+                def _get_render_info(b_box):
+                    t_box = tuple(int(round(v)) for v in b_box)
+                    if t_box in bubble_render_info_map:
+                        return bubble_render_info_map[t_box]
+                    for map_box, info in bubble_render_info_map.items():
+                        if len(map_box) == 4 and all(abs(c1 - c2) <= 3 for c1, c2 in zip(t_box, map_box)):
+                            return info
+                    return None
                 log_message("Rendering translations...", verbose=verbose)
                 if len(translated_texts) == len(sorted_bubble_data):
                     invalid_translation_values = {
@@ -1835,11 +1939,16 @@ def translate_and_render(
                                 dist = ((b_cx - r_cx) ** 2 + (b_cy - r_cy) ** 2) ** 0.5
                                 min_dim = min(b_w, b_h, r_w, r_h)
 
-                                # Strong duplicate indicator: one box nearly contains the other (IoA > 0.60) or heavy overlap (IoU > 0.50)
-                                if iou > 0.50 or ioa_b > 0.60 or ioa_r > 0.60:
+                                # Dedup Guard: Only skip if this bubble is genuinely redundant with an already rendered bubble.
+                                # b is redundant if:
+                                # 1. High IoU (>= 0.60): both boxes cover virtually the same area.
+                                # 2. Both IoA >= 0.75: boxes are mutually inclusive and similar size.
+                                # 3. b is nearly completely inside r (ioa_b >= 0.85) AND b is not significantly larger than r.
+                                # (NEVER use ioa_r alone: a tiny bubble r overlapping a giant bubble b must NEVER cause b to be skipped!)
+                                if iou > 0.60 or (ioa_b > 0.75 and ioa_r > 0.75) or (ioa_b > 0.85 and b_area <= 1.25 * r_area):
                                     is_render_duplicate = True
                                     log_message(
-                                        f"Skipping duplicate render for bubble {bbox} ('{text[:25]}...'): overlaps rendered {r_x1, r_y1, r_x2, r_y2} (IoU={iou:.2f}, IoA={ioa_b:.2f})",
+                                        f"Skipping duplicate render for bubble {bbox} ('{text[:25]}...'): overlaps rendered {r_x1, r_y1, r_x2, r_y2} (IoU={iou:.2f}, IoA_b={ioa_b:.2f}, IoA_r={ioa_r:.2f})",
                                         always_print=True,
                                     )
                                     break
@@ -1847,6 +1956,7 @@ def translate_and_render(
                         if is_render_duplicate:
                             continue
                         is_outside_text = bubble.get("is_outside_text", False)
+                        is_inpainted_or_dosb = False
 
                         if (
                             not text
@@ -1990,15 +2100,28 @@ def translate_and_render(
                             max_font = main_max_font
                             line_spacing = config.rendering.line_spacing_mult
                             use_ligs = config.rendering.use_ligatures
-                            render_info = bubble_render_info_map.get(tuple(bbox))
+                            render_info = _get_render_info(bbox)
                             bubble_color_bgr = (255, 255, 255)
                             cleaned_mask = None
                             base_mask = None
                             is_sam_mask = False
                             text_color_rgb = None
+                            is_inpainted_or_dosb = bool(
+                                bubble.get("do_like_osb")
+                                or _match_bbox(tuple(int(round(v)) for v in bbox), _do_like_osb_bboxes)
+                                or (render_info and render_info.get("inpainted"))
+                                or (render_info and render_info.get("do_like_osb"))
+                            )
                             if render_info:
                                 bubble_color_bgr = render_info["color"]
-                                cleaned_mask = render_info.get("mask")
+                                if is_inpainted_or_dosb:
+                                    cleaned_mask = None
+                                    log_message(
+                                        f"Bubble {bbox}: Using Bbox Fallback (cleaned_mask=None) for inpainted/do_like_osb",
+                                        verbose=verbose,
+                                    )
+                                else:
+                                    cleaned_mask = render_info.get("mask")
                                 base_mask = render_info.get("base_mask")
                                 is_sam_mask = render_info.get("is_sam", False)
                                 text_color_bgr_val = render_info.get("text_color_bgr")
@@ -2008,6 +2131,14 @@ def translate_and_render(
                                         text_color_bgr_val[1],
                                         text_color_bgr_val[0],
                                     )
+                                if is_inpainted_or_dosb:
+                                    bg_lum = (
+                                        0.299 * bubble_color_bgr[2]
+                                        + 0.587 * bubble_color_bgr[1]
+                                        + 0.114 * bubble_color_bgr[0]
+                                    )
+                                    if bg_lum < 140:
+                                        text_color_rgb = (255, 255, 255)
                             # Regular bubbles: default to horizontal, support auto-rotation if enabled
                             vertical_stack = False
                             rotation_deg = 0.0
@@ -2021,6 +2152,23 @@ def translate_and_render(
                                     rotation_deg = 0.0
                                 else:
                                     rotation_deg = raw_rot
+
+                            # Auto tilt for stylized / do_like_osb tall bubbles
+                            bw = bbox[2] - bbox[0]
+                            bh = bbox[3] - bbox[1]
+                            aspect = bh / max(1.0, float(bw))
+                            if is_inpainted_or_dosb and aspect >= 1.4:
+                                if abs(rotation_deg) < 0.01 or rotation_deg < 0:
+                                    rotation_deg = 12.0
+                                log_message(f"Bubble {bbox}: Applied default positive leaf tilt {rotation_deg:.1f}°", verbose=verbose)
+
+                            # For elongated bubbles without spaces, insert breaks after punctuation so DP can wrap
+                            if "\n" not in text and aspect >= 1.3 and " " not in text and len(text) >= 7:
+                                for sep in ("~", "♡", "♥", "..."):
+                                    if sep in text and not text.startswith(sep) and not text.endswith(sep):
+                                        idx = text.index(sep) + len(sep)
+                                        text = text[:idx] + "\n" + text[idx:]
+                                        break
 
                         # Latin languages use hyphenation; Korean/Thai use
                         # no-hyphen emergency breaks under the same user setting.
@@ -2062,9 +2210,13 @@ def translate_and_render(
                                 config.rendering.detach_trailing_punctuation
                             ),
                             auto_vertical_text=(
-                                config.outside_text.osb_auto_vertical_text
-                                if is_outside_text
-                                else config.rendering.auto_vertical_text
+                                False
+                                if is_inpainted_or_dosb
+                                else (
+                                    config.outside_text.osb_auto_vertical_text
+                                    if is_outside_text
+                                    else config.rendering.auto_vertical_text
+                                )
                             ),
                             vertical_line_spacing_mult=(
                                 config.outside_text.osb_vertical_line_spacing_mult
@@ -2366,6 +2518,7 @@ def translate_and_render(
                                             bubble_id=str(i + 1),
                                             rotation_deg=rotation_deg,
                                             vertical_stack=vertical_stack,
+                                            text_color_rgb=text_color_rgb,
                                             raise_on_safe_error=False,
                                             conjoined_neighbor_bboxes=bubble.get("conjoined_neighbor_bboxes") if isinstance(bubble, dict) else None,
                                         )
@@ -2383,6 +2536,108 @@ def translate_and_render(
                                 )
                                 rendered_image = pil_cleaned_image
                                 success = False
+
+                        if not success and cleaned_mask is not None:
+                            try:
+                                log_message(
+                                    f"Bubble render failed with cleaned_mask for {bbox}, retrying with Bbox Fallback (cleaned_mask=None)",
+                                    verbose=verbose,
+                                    always_print=True,
+                                )
+                                fallback_config = render_config
+                                if render_config.min_font_size > 8:
+                                    fallback_config = RenderingConfig(
+                                        font_dir=render_config.font_dir,
+                                        max_font_size=render_config.max_font_size,
+                                        min_font_size=8,
+                                        line_spacing_mult=render_config.line_spacing_mult,
+                                        use_subpixel_rendering=render_config.use_subpixel_rendering,
+                                        font_hinting=render_config.font_hinting,
+                                        use_ligatures=render_config.use_ligatures,
+                                        hyphenate_before_scaling=True,
+                                        hyphen_penalty=render_config.hyphen_penalty,
+                                        hyphenation_min_word_length=min(render_config.hyphenation_min_word_length, 4),
+                                        badness_exponent=render_config.badness_exponent,
+                                        padding_pixels=render_config.padding_pixels,
+                                        outline_width=render_config.outline_width,
+                                        supersampling_factor=render_config.supersampling_factor,
+                                        detach_trailing_punctuation=render_config.detach_trailing_punctuation,
+                                        auto_vertical_text=False,
+                                        vertical_line_spacing_mult=render_config.vertical_line_spacing_mult,
+                                        auto_rotate_text=render_config.auto_rotate_text,
+                                        auto_rotate_confidence_threshold=render_config.auto_rotate_confidence_threshold,
+                                        vertical_font_size_mult=render_config.vertical_font_size_mult,
+                                    )
+                                rendered_image = render_text_skia(
+                                    pil_image=pil_cleaned_image,
+                                    text=text,
+                                    bbox=bbox,
+                                    font_dir=font_dir,
+                                    cleaned_mask=None,
+                                    bubble_color_bgr=bubble_color_bgr,
+                                    config=fallback_config,
+                                    verbose=verbose,
+                                    bubble_id=str(i + 1),
+                                    rotation_deg=rotation_deg,
+                                    vertical_stack=vertical_stack,
+                                    text_color_rgb=text_color_rgb,
+                                    raise_on_safe_error=False,
+                                    conjoined_neighbor_bboxes=bubble.get("conjoined_neighbor_bboxes") if isinstance(bubble, dict) else None,
+                                )
+                                success = True
+                                log_message(
+                                    f"Bbox Fallback succeeded for bubble {bbox}",
+                                    verbose=verbose,
+                                    always_print=True,
+                                )
+                            except Exception as e_bbox:
+                                log_message(
+                                    f"Bbox Fallback failed for {bbox}: {e_bbox}",
+                                    verbose=verbose,
+                                )
+                                success = False
+
+                        # Auto Smart Bbox Fallback: If safe area with cleaned_mask resulted in an overly constricted font size
+                        if success and cleaned_mask is not None:
+                            fs_mask = int(rendered_image.info.get("font_size", 0) or 0)
+                            bw = int(round(bbox[2] - bbox[0]))
+                            bh = int(round(bbox[3] - bbox[1]))
+                            if bw >= 40 and bh >= 40 and fs_mask > 0:
+                                should_try_candidate = (
+                                    (fs_mask < 36 or fs_mask < (render_config.max_font_size * 0.70))
+                                    and len(text.strip()) < 80
+                                )
+                                if should_try_candidate:
+                                    try:
+                                        candidate_img = render_text_skia(
+                                            pil_image=pil_cleaned_image,
+                                            text=text,
+                                            bbox=bbox,
+                                            font_dir=font_dir,
+                                            cleaned_mask=None,
+                                            bubble_color_bgr=bubble_color_bgr,
+                                            config=render_config,
+                                            verbose=verbose,
+                                            bubble_id=str(i + 1),
+                                            rotation_deg=rotation_deg,
+                                            vertical_stack=vertical_stack,
+                                            text_color_rgb=text_color_rgb,
+                                            raise_on_safe_error=False,
+                                            conjoined_neighbor_bboxes=bubble.get("conjoined_neighbor_bboxes") if isinstance(bubble, dict) else None,
+                                        )
+                                        fs_bbox = int(candidate_img.info.get("font_size", 0) or 0)
+                                        if fs_bbox >= fs_mask + 2 or (fs_mask > 0 and (fs_bbox / fs_mask) >= 1.15):
+                                            log_message(
+                                                f"Auto Bbox Fallback: safe area constricted font size ({fs_mask}px -> {fs_bbox}px) for {bbox}",
+                                                verbose=verbose,
+                                                always_print=True,
+                                            )
+                                            rendered_image = candidate_img
+                                    except Exception as e_c:
+                                        log_message(
+                                            f"Candidate Bbox render failed for {bbox}: {e_c}",
+                                            verbose=verbose,
+                                        )
 
                         if not success:
                             # Emergency render fallback for speech bubbles:
@@ -2406,7 +2661,7 @@ def translate_and_render(
                                     text=text,
                                     bbox=bbox,
                                     font_dir=font_dir,
-                                    cleaned_mask=cleaned_mask,
+                                    cleaned_mask=None,
                                     bubble_color_bgr=bubble_color_bgr,
                                     config=emergency_config,
                                     verbose=verbose,
@@ -3052,8 +3307,12 @@ def batch_translate_images(
         and getattr(config.outside_text, "colab_server_url", None)
     ):
         try:
-            from core.image.colab_client import ColabClientManager
-            ColabClientManager.trigger_background_preflight(config.outside_text.colab_server_url)
+            from core.image.remote_client import RemoteClientManager
+            RemoteClientManager.trigger_background_preflight(
+                config.outside_text.colab_server_url,
+                coordinator=getattr(config, "request_coordinator", None),
+                config=config,
+            )
         except Exception:
             pass
 

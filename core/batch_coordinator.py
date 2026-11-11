@@ -24,6 +24,13 @@ class BatchRequestCoordinator:
         self._cancellation_manager = cancellation_manager
         self._local = threading.local()
 
+    def update_capacity(self, new_capacity: int):
+        """Update request concurrency limit dynamically."""
+        cap = max(1, int(new_capacity or 1))
+        if cap != self.max_requests:
+            self.max_requests = cap
+            self._semaphore = threading.BoundedSemaphore(cap)
+
     def _check_cancelled(self) -> None:
         if (
             self._cancellation_manager is not None
@@ -122,33 +129,28 @@ def partition_non_overlapping_waves(
     items: Iterable[T],
     get_bbox: Callable[[T], Optional[BBox]],
 ) -> List[List[T]]:
-    """Partition items into ordered waves with no overlapping bboxes per wave."""
+    """Partition items into ordered waves with no overlapping bboxes per wave using first-fit bin packing."""
     waves: List[List[T]] = []
-    current_wave: List[T] = []
-    current_bboxes: List[BBox] = []
+    wave_bboxes: List[List[BBox]] = []
 
     for item in items:
         bbox = get_bbox(item)
         if bbox is None:
-            if current_wave:
-                waves.append(current_wave)
-                current_wave = []
-                current_bboxes = []
             waves.append([item])
+            wave_bboxes.append([])
             continue
 
-        if current_bboxes and any(
-            bboxes_overlap(bbox, other) for other in current_bboxes
-        ):
-            waves.append(current_wave)
-            current_wave = []
-            current_bboxes = []
+        placed = False
+        for wi in range(len(waves)):
+            if not any(bboxes_overlap(bbox, other) for other in wave_bboxes[wi]):
+                waves[wi].append(item)
+                wave_bboxes[wi].append(bbox)
+                placed = True
+                break
 
-        current_wave.append(item)
-        current_bboxes.append(bbox)
-
-    if current_wave:
-        waves.append(current_wave)
+        if not placed:
+            waves.append([item])
+            wave_bboxes.append([bbox])
 
     return waves
 
