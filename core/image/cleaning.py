@@ -1,9 +1,6 @@
-import gc
-import os
 import random
-import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any
 
 import cv2
 import numpy as np
@@ -15,20 +12,26 @@ from core.batch_coordinator import (
     paste_image_region,
 )
 from core.scaling import scale_area, scale_kernel, scale_scalar
-from utils.exceptions import CleaningError, ImageProcessingError, ValidationError
+from utils.cancellation import raise_if_cancelled
+from utils.exceptions import (
+    CancellationError,
+    CleaningError,
+    ImageProcessingError,
+    ValidationError,
+)
 from utils.logging import log_message
 
 from .detection import detect_speech_bubbles
-from .image_utils import estimate_mask_rotation_angle, pil_to_cv2
-from .inpainting import FluxKleinInpainter, FluxKontextInpainter
-from .tilt_detection import detect_crop_tilt_angle
+from .glyph_mask import art_in_fill, glyphs_missed_by_fill
+from .image_utils import pil_to_cv2
+from .inpainting import make_flux_inpainter
+from .page_glyph_map import PageGlyphMap
 
-# Cleaning parameters
 GRAYSCALE_MIDPOINT = 128  # Threshold for determining black vs white bubbles
-MIN_CONTOUR_AREA = 50  # Minimum area threshold for filtering small contours
-DILATION_KERNEL_SIZE = (7, 7)  # Kernel size for morphological dilation
-EROSION_KERNEL_SIZE = (5, 5)  # Kernel size for morphological erosion
-DISTANCE_TRANSFORM_MASK_SIZE = 5  # Mask size for distance transform
+MIN_CONTOUR_AREA = 50
+DILATION_KERNEL_SIZE = (7, 7)
+EROSION_KERNEL_SIZE = (5, 5)
+DISTANCE_TRANSFORM_MASK_SIZE = 5
 
 # Classification threshold for solid background bubbles (interior sampling)
 # Lower threshold (0.65) accounts for residual text mask contours and erosion artifacts
@@ -51,7 +54,7 @@ def _normalize_mask(mask: np.ndarray) -> np.ndarray:
 
 def _resample_inpainted_bubble_color(
     pil_working: Image.Image,
-    bubble_info: Dict[str, Any],
+    bubble_info: dict[str, Any],
     mask_bool: np.ndarray,
 ) -> None:
     cv_after = cv2.cvtColor(np.array(pil_working.convert("RGB")), cv2.COLOR_RGB2BGR)
@@ -61,19 +64,44 @@ def _resample_inpainted_bubble_color(
         bubble_info["color"] = (mean_val, mean_val, mean_val)
 
 
+def _bubble_inpaint_mask(
+    mask: np.ndarray, glyph_map: PageGlyphMap | None, inpaint_method: str
+) -> np.ndarray:
+    """LaMa erases every masked pixel, so it gets only the letters."""
+    if glyph_map is None or inpaint_method != "lama_manga":
+        return mask
+    return glyph_map.lama_mask(mask)
+
+
+def _composite_bubble(
+    before: Image.Image,
+    after: Image.Image,
+    mask: np.ndarray,
+    glyph_map: PageGlyphMap | None,
+    inpaint_method: str,
+    preserve_art: bool,
+) -> Image.Image:
+    """Keep the original art between and around the letters of an edit-model redraw,
+    which covers the whole bubble interior."""
+    if glyph_map is None or inpaint_method == "lama_manga" or not preserve_art:
+        return after
+    return glyph_map.composite(before, after, mask)
+
+
 def _inpaint_colored_bubbles_with_coordinator(
     pil_working: Image.Image,
-    colored_bubbles: List[Dict[str, Any]],
+    colored_bubbles: list[dict[str, Any]],
     inpainter: Any,
     base_seed: int,
     verbose: bool,
     request_coordinator: Any,
+    glyph_map: PageGlyphMap | None,
+    inpaint_method: str,
+    preserve_art: bool,
 ) -> Image.Image:
     candidates = []
     for idx, bubble_info in enumerate(colored_bubbles):
-        mask_np = bubble_info.get("base_mask")
-        if mask_np is None:
-            mask_np = bubble_info["mask"]
+        mask_np = bubble_info["mask"]
         mask_bool = mask_np.astype(bool)
         context_bbox = expanded_mask_bbox(mask_bool, pil_working.size)
         candidates.append(
@@ -81,6 +109,9 @@ def _inpaint_colored_bubbles_with_coordinator(
                 "index": idx,
                 "bubble_info": bubble_info,
                 "mask": mask_bool,
+                "inpaint_mask": _bubble_inpaint_mask(
+                    mask_bool, glyph_map, inpaint_method
+                ),
                 "seed": base_seed + idx if base_seed > 0 else base_seed,
                 "bbox_tuple": bubble_info.get("bbox"),
                 "context_bbox": context_bbox,
@@ -99,13 +130,13 @@ def _inpaint_colored_bubbles_with_coordinator(
     for wave in waves:
         base_image = pil_working
 
-        def make_job(candidate):
+        def make_job(candidate, base_img=base_image):
             def job():
-                image_for_job = base_image.copy()
+                image_for_job = base_img.copy()
                 try:
                     result_image = inpainter.inpaint_mask(
                         image_for_job,
-                        candidate["mask"],
+                        candidate["inpaint_mask"],
                         seed=candidate["seed"],
                         verbose=verbose,
                         ocr_params={
@@ -113,11 +144,21 @@ def _inpaint_colored_bubbles_with_coordinator(
                             "bbox": candidate["bbox_tuple"],
                         },
                     )
+                    result_image = _composite_bubble(
+                        base_img,
+                        result_image,
+                        candidate["mask"],
+                        glyph_map,
+                        inpaint_method,
+                        preserve_art,
+                    )
                     return {
                         "candidate": candidate,
                         "image": result_image,
                         "error": None,
                     }
+                except CancellationError:
+                    raise
                 except Exception as e:
                     return {
                         "candidate": candidate,
@@ -155,6 +196,41 @@ def _inpaint_colored_bubbles_with_coordinator(
     return pil_working
 
 
+def _polygon_mask(
+    detection: dict[str, Any], img_height: int, img_width: int, verbose: bool
+) -> np.ndarray | None:
+    """Rasterize a YOLO detection's polygon, or None (logged) when it has no usable one."""
+    bbox = detection.get("bbox")
+    points_list = detection.get("mask_points")
+    if points_list is None or len(points_list) == 0:
+        log_message(f"Skipping detection {bbox}: no mask points", verbose=verbose)
+        return None
+    try:
+        points = np.array(points_list, dtype=np.float32)
+        if points.ndim == 3 and points.shape[1] == 1:
+            points_int = np.round(points).astype(int)
+        elif points.ndim == 2 and points.shape[1] == 2:
+            points_int = np.round(points).astype(int).reshape((-1, 1, 2))
+        else:
+            log_message(
+                f"Skipping detection {bbox}: invalid mask format", verbose=verbose
+            )
+            return None
+        yolo_mask = np.zeros((img_height, img_width), dtype=np.uint8)
+        cv2.fillPoly(yolo_mask, [points_int], 255)
+        return _normalize_mask(yolo_mask)
+    except Exception as e:
+        log_message(
+            f"Error processing YOLO mask for detection {bbox}: {e}", always_print=True
+        )
+        return None
+
+
+def _shift_bbox(bbox, dx: int, dy: int) -> tuple:
+    x1, y1, x2, y2 = bbox
+    return (x1 - dx, y1 - dy, x2 - dx, y2 - dy)
+
+
 def _build_adaptive_shrink_mask(
     roi_mask: np.ndarray,
     roi_shrink_px: float,
@@ -167,8 +243,7 @@ def _build_adaptive_shrink_mask(
     JUNCTION_MIN_SHRINK is applied.  Without this, the distance-transform
     shrink pinches off narrow junction passages and leaves remnant text.
     """
-    adjacency_margin = max(1, int(round(JUNCTION_ADJACENCY_MARGIN * processing_scale)))
-    junction_min_shrink = max(1.0, JUNCTION_MIN_SHRINK * processing_scale)
+    adjacency_margin = max(1, round(JUNCTION_ADJACENCY_MARGIN * processing_scale))
 
     dist_map = cv2.distanceTransform(
         roi_mask, cv2.DIST_L2, DISTANCE_TRANSFORM_MASK_SIZE
@@ -198,7 +273,9 @@ def _build_adaptive_shrink_mask(
             continue
 
         junction_slice = dist_map[zone_y1:zone_y2, zone_x1:zone_x2]
-        restored = np.where(junction_slice >= junction_min_shrink, 255, 0).astype(
+        # Not scaled: ROI edge pixels sit at distance exactly 1.0, so a scaled
+        # threshold drops that ring and strands text straddling the split line
+        restored = np.where(junction_slice >= JUNCTION_MIN_SHRINK, 255, 0).astype(
             np.uint8
         )
         np.bitwise_or(
@@ -225,10 +302,11 @@ def process_single_bubble(
     constraint_erosion_kernel=None,
     min_contour_area: float = MIN_CONTOUR_AREA,
     classify_colored: bool = False,
-    neighbor_bboxes: Optional[list] = None,
+    neighbor_bboxes: list | None = None,
     processing_scale: float = 1.0,
-    image_bgr: Optional[np.ndarray] = None,
+    image_bgr: np.ndarray | None = None,
     auto_threshold: bool = False,
+    glyph_prob: np.ndarray | None = None,
 ):
     """
     Process a single speech bubble mask to extract text regions and determine fill color.
@@ -252,9 +330,14 @@ def process_single_bubble(
         processing_scale: Processing scale multiplier
         image_bgr (numpy.ndarray): BGR image for text color sampling
         auto_threshold (bool): Scale thresholding_value by the bubble's background level
+        glyph_prob (numpy.ndarray): Page text probability; the mask then also takes the
+            letters inside the bubble that the fill leaves uncovered
 
     Returns:
-        tuple: (final_mask, fill_color_bgr, is_colored, sample_color_bgr, text_bbox, text_color_bgr)
+        tuple: (final_mask, fill_color_bgr, is_colored, sample_color_bgr, text_bbox,
+            text_color_bgr, art_mask). final_mask covers the bubble interior that text
+            can be rendered in; art_mask (bool, or None) is the ink inside it that the
+            fill leaves alone
 
     Raises:
         CleaningError: If processing fails
@@ -270,6 +353,27 @@ def process_single_bubble(
             constraint_erosion_kernel = cv2.getStructuringElement(
                 cv2.MORPH_ELLIPSE, EROSION_KERNEL_SIZE
             )
+
+        # Work on a crop around the bubble instead of the whole page. The margin covers
+        # the dilation, the double erosion and a zero ring for the distance transform,
+        # so the results match full-page processing exactly.
+        bx, by, bw, bh = cv2.boundingRect(base_mask)
+        margin = (
+            max(dilation_kernel.shape) // 2
+            + 2 * (max(constraint_erosion_kernel.shape) // 2)
+            + 2
+        )
+        ox, oy = max(0, bx - margin), max(0, by - margin)
+        crop = (
+            slice(oy, min(img_height, by + bh + margin)),
+            slice(ox, min(img_width, bx + bw + margin)),
+        )
+        base_mask = base_mask[crop]
+        img_gray = img_gray[crop]
+        if image_bgr is not None:
+            image_bgr = image_bgr[crop]
+        crop_height, crop_width = base_mask.shape
+
         masked_pixels = img_gray[base_mask == 255]
         if masked_pixels.size == 0:
             log_message(
@@ -279,30 +383,7 @@ def process_single_bubble(
             raise CleaningError(f"Empty mask for detection {detection_bbox}")
 
         mean_pixel_value = np.mean(masked_pixels)
-        p75_value = float(np.percentile(masked_pixels, 75))
-        p60_value = float(np.percentile(masked_pixels, 60))
-
-        # A true black bubble is dominated by dark pixels (text is only ~15-20% white ink).
-        # When a white bubble is on a dark panel (e.g. with a rectangular bbox mask from RT-DETR),
-        # dark corners can pull mean < 128, but p75 (or center core) remains bright (> 180).
-        if mean_pixel_value < GRAYSCALE_MIDPOINT:
-            if p75_value > 180 or p60_value > 150:
-                is_black_bubble = False
-            elif detection_bbox is not None:
-                # Check center core (middle 50% box)
-                bx1, by1, bx2, by2 = [int(round(v)) for v in detection_bbox]
-                cy1, cy2 = by1 + (by2 - by1) // 4, by2 - (by2 - by1) // 4
-                cx1, cx2 = bx1 + (bx2 - bx1) // 4, bx2 - (bx2 - bx1) // 4
-                if cy2 > cy1 and cx2 > cx1:
-                    core_mean = float(np.mean(img_gray[cy1:cy2, cx1:cx2]))
-                    is_black_bubble = core_mean < GRAYSCALE_MIDPOINT
-                else:
-                    is_black_bubble = True
-            else:
-                is_black_bubble = True
-        else:
-            is_black_bubble = False
-
+        is_black_bubble = mean_pixel_value < GRAYSCALE_MIDPOINT
         fill_color_bgr = (0, 0, 0) if is_black_bubble else (255, 255, 255)
         is_colored_bubble = False
         sample_color_bgr: tuple[int, int, int] = fill_color_bgr
@@ -362,8 +443,8 @@ def process_single_bubble(
             shrunk_roi_mask = _build_adaptive_shrink_mask(
                 roi_mask,
                 float(roi_shrink_px),
-                detection_bbox,
-                neighbor_bboxes,
+                _shift_bbox(detection_bbox, ox, oy),
+                [_shift_bbox(b, ox, oy) for b in neighbor_bboxes],
                 processing_scale=processing_scale,
             )
         else:
@@ -394,8 +475,8 @@ def process_single_bubble(
             cx = int(m["m10"] / m["m00"])
             cy = int(m["m01"] / m["m00"])
             if (
-                0 <= cx < img_width
-                and 0 <= cy < img_height
+                0 <= cx < crop_width
+                and 0 <= cy < crop_height
                 and eroded_constraint_mask[cy, cx] == 255
             ):
                 valid_contours.append(cnt)
@@ -407,12 +488,11 @@ def process_single_bubble(
 
         text_bbox = None
         if valid_contours:
-            validated_mask = np.zeros((img_height, img_width), dtype=np.uint8)
+            validated_mask = np.zeros((crop_height, crop_width), dtype=np.uint8)
             cv2.drawContours(
                 validated_mask, valid_contours, -1, 255, thickness=cv2.FILLED
             )
 
-            # Re-contour to get clean boundary from validated mask
             boundary_contours, _ = cv2.findContours(
                 validated_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
             )
@@ -420,10 +500,27 @@ def process_single_bubble(
                 largest_contour = max(boundary_contours, key=cv2.contourArea)
                 final_mask = np.zeros((img_height, img_width), dtype=np.uint8)
                 cv2.drawContours(
-                    final_mask, [largest_contour], -1, 255, thickness=cv2.FILLED
+                    final_mask,
+                    [largest_contour],
+                    -1,
+                    255,
+                    thickness=cv2.FILLED,
+                    offset=(ox, oy),
                 )
                 x, y, w, h = cv2.boundingRect(largest_contour)
-                text_bbox = (x, y, x + w, y + h)
+                text_bbox = (x + ox, y + oy, x + ox + w, y + oy + h)
+                if glyph_prob is not None:
+                    # Within the same shrunk ROI as the fill, so where letters cross
+                    # the outline, the outline is kept
+                    final_crop = final_mask[crop]
+                    final_crop[
+                        glyphs_missed_by_fill(
+                            glyph_prob[crop],
+                            (base_mask == 255) & (shrunk_roi_mask == 255),
+                            final_crop == 255,
+                            (img_width, img_height),
+                        )
+                    ] = 255
 
                 if classify_colored:
                     # Sample bubble interior excluding exact text pixels and outline to determine if colored
@@ -512,6 +609,20 @@ def process_single_bubble(
                             verbose=verbose,
                         )
 
+                art_mask = None
+                if glyph_prob is not None and not is_colored_bubble:
+                    # On non-solid backgrounds the "ink" is shading, which would stay
+                    # as islands in a flat fill
+                    art_crop = art_in_fill(
+                        glyph_prob[crop],
+                        thresholded_roi == 0,
+                        final_mask[crop] == 255,
+                        (img_width, img_height),
+                    )
+                    if art_crop.any():
+                        art_mask = np.zeros((img_height, img_width), dtype=bool)
+                        art_mask[crop] = art_crop
+
                 text_color_bgr = None
                 if image_bgr is not None:
                     text_mask = cv2.bitwise_and(
@@ -552,6 +663,7 @@ def process_single_bubble(
                     sample_color_bgr,
                     text_bbox,
                     text_color_bgr,
+                    art_mask,
                 )
 
         raise CleaningError("Failed to process bubble mask")
@@ -563,131 +675,39 @@ def process_single_bubble(
         )
         raise CleaningError("Failed to process bubble mask") from e
 
-def estimate_bubble_orientation_angle(
-    bubble_mask: np.ndarray,
-    raw_text_tilt_deg: float = 0.0,
-    raw_text_conf: float = 0.0,
-    min_bubble_aspect_ratio: float = 1.25,
-    min_tilt_threshold_deg: float = 5.0,
-    max_tilt_threshold_deg: float = 30.0,
-) -> float:
-    """Dual-Consensus Tilt Guard for Speech Bubbles.
-
-    Determines if a speech bubble is truly rotated or upright (0.0 deg).
-    1. Extracts the largest outer contour of the bubble interior mask.
-    2. Measures geometric orientation using minAreaRect and fitEllipse.
-    3. If the bubble is nearly circular/square or upright (< 5 deg from vertical):
-       forces 0.0 deg (neutralizes false Radon/PCA text-crop tilts on vertical CJK text).
-    4. If the bubble is elongated and physically tilted (5 deg <= abs(angle) <= 30 deg):
-       validates with text ink or adopts the verified bubble orientation angle.
-    """
-    if bubble_mask is None or not np.any(bubble_mask):
-        return 0.0
-
-    cnts, _ = cv2.findContours(
-        (bubble_mask > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-    )
-    if not cnts:
-        return 0.0
-
-    main_cnt = max(cnts, key=cv2.contourArea)
-    if cv2.contourArea(main_cnt) < 100:
-        return 0.0
-
-    bubble_angle = None
-    aspect_ratio = 1.0
-
-    # 1. Orientation via fitEllipse if sufficient points exist
-    if len(main_cnt) >= 5:
-        try:
-            center, (d1, d2), el_angle = cv2.fitEllipse(main_cnt)
-            major = max(d1, d2)
-            minor = max(1.0, min(d1, d2))
-            aspect_ratio = major / minor
-            if el_angle > 90.0:
-                bubble_angle = float(el_angle - 180.0)
-            else:
-                bubble_angle = float(el_angle)
-        except Exception:
-            bubble_angle = None
-
-    # 2. Fallback or cross-check via minAreaRect
-    if bubble_angle is None or aspect_ratio < 1.05:
-        rect_center, (rw, rh), rect_angle = cv2.minAreaRect(main_cnt)
-        major = max(rw, rh)
-        minor = max(1.0, min(rw, rh))
-        aspect_ratio = major / minor
-        if rw < rh:
-            bubble_angle = float(rect_angle)
-        else:
-            bubble_angle = float(rect_angle + 90.0)
-
-    if bubble_angle is None:
-        return 0.0
-
-    while bubble_angle > 90.0:
-        bubble_angle -= 180.0
-    while bubble_angle < -90.0:
-        bubble_angle += 180.0
-
-    # Layer 1: Upright or nearly circular bubbles snap strictly to 0.0 deg
-    if aspect_ratio < min_bubble_aspect_ratio or abs(bubble_angle) < min_tilt_threshold_deg:
-        return 0.0
-
-    # Guard: If detected text ink is upright or reliable, strictly trust text orientation over bubble contour
-    if raw_text_conf >= 0.35 and abs(raw_text_tilt_deg) < min_tilt_threshold_deg:
-        return 0.0
-
-    # Guard: Rectangular / boxy speech & narration boxes (solidity > 0.80) are aligned with panel frames; never tilt
-    rect_box = cv2.boundingRect(main_cnt)
-    bbox_area = float(max(1, rect_box[2] * rect_box[3]))
-    if (cv2.contourArea(main_cnt) / bbox_area) > 0.80:
-        return 0.0
-
-    # Layer 2: Bubble shape itself is tilted
-    # Strictly require consensus between text ink and bubble geometry to prevent false tilts
-    # caused by hair cutouts, spikes, or irregular contour boundaries.
-    if min_tilt_threshold_deg <= abs(bubble_angle) <= max_tilt_threshold_deg:
-        if raw_text_conf >= 0.4 and (bubble_angle * raw_text_tilt_deg) > 0 and abs(raw_text_tilt_deg) >= 5.0:
-            return float(bubble_angle)
-
-    return 0.0
-
 
 def clean_speech_bubbles(
-    image_input: Union[str, Path, Image.Image],
+    image_input: str | Path | Image.Image,
     model_path,
     confidence=0.6,
     pre_computed_detections=None,
     device=None,
     thresholding_value: int = 200,
     use_otsu_threshold: bool = False,
-    auto_threshold: bool = False,
     roi_shrink_px: int = 5,
     verbose: bool = False,
     processing_scale: float = 1.0,
     conjoined_confidence=0.35,
+    auto_threshold: bool = False,
     inpaint_colored_bubbles: bool = False,
     flux_hf_token: str = "",
-    flux_num_inference_steps: int = 8,
+    flux_num_inference_steps: int = 4,
     flux_residual_diff_threshold: float = 0.15,
     flux_seed: int = 1,
     osb_text_verification: bool = False,
     osb_text_hf_token: str = "",
     inpaint_method: str = "flux_kontext",
     flux_backend: str = "sdnq",
-    flux_low_vram: bool = False,
-    flux_sdcpp_cache_mode: str = "none",
+    flux_low_vram: bool = True,
+    flux_sdcpp_cache_mode: str = "step-skip",
     flux_sdcpp_diffusion_quant: str = "Q4_K_M",
     flux_sdcpp_text_encoder_quant: str = "",
     flux_luminance_correction: bool = True,
     flux_upscale_small_crops: bool = True,
     bubble_detector_model: str = "yolo_2",
-    request_coordinator: Optional[Any] = None,
-    auto_rotate_text: bool = True,
-    auto_rotate_confidence_threshold: float = 0.5,
-    cloudflare_accounts: str = "",
-    colab_server_url: str = "",
+    request_coordinator: Any | None = None,
+    flux_preserve_art: bool = True,
+    glyph_map: PageGlyphMap | None = None,
 ):
     """
     Clean speech bubbles using YOLO/SAM masks and optional Flux inpainting for colored bubbles.
@@ -701,6 +721,8 @@ def clean_speech_bubbles(
         thresholding_value (int): Fixed threshold value for text detection (0-255). Lower values (e.g., 180)
                                  are useful for uncleaned text close to bubble's edges.
         use_otsu_threshold (bool): If True, use Otsu's method for thresholding instead of the fixed value.
+        auto_threshold (bool): If True, scale thresholding_value by each bubble's background level
+                               (ignored when use_otsu_threshold is set).
         roi_shrink_px (int): Number of pixels to shrink the ROI inwards before identification/fill.
         inpaint_colored_bubbles (bool): If True, detect non-solid background bubbles and inpaint text with Flux.
         flux_hf_token (str): Hugging Face token for Flux downloads (shared with outside-text removal).
@@ -709,11 +731,16 @@ def clean_speech_bubbles(
         flux_seed (int): Seed for Flux; -1 enables random per run.
         osb_text_verification (bool): When True, expand bubble boxes to fully cover OSB text detections.
         osb_text_hf_token (str): Optional token for OSB text model downloads.
+        flux_preserve_art (bool): Paste edit-model redraws of colored bubbles only over
+            the letters of `glyph_map`.
+        glyph_map: Text map of the original page. Letters the fill leaves uncovered are
+            cleaned too, and LaMa inpaints only the letters of colored bubbles.
 
     Returns:
         numpy.ndarray: Cleaned image with text removed.
         list[dict]: A list of dictionaries per bubble containing:
                     - 'mask' (np.ndarray): validated text mask (0/255)
+                    - 'art_mask' (np.ndarray|None): ink inside 'mask' left unpainted
                     - 'base_mask' (np.ndarray): normalized detection mask used for processing
                     - 'color' (tuple BGR): sampled bubble color
                     - 'bbox' (tuple): detection bounding box
@@ -731,9 +758,6 @@ def clean_speech_bubbles(
         else:
             pil_image = image_input
             image_path = None  # In-memory image has no path
-
-        if pil_image.mode != "RGB":
-            pil_image = pil_image.convert("RGB")
 
         image = pil_to_cv2(pil_image)
         img_height, img_width = image.shape[:2]
@@ -766,6 +790,7 @@ def clean_speech_bubbles(
             )
 
         processed_bubbles = []
+        glyph_prob = glyph_map.get() if glyph_map is not None and detections else None
 
         effective_roi_shrink_px = float(
             scale_scalar(
@@ -788,324 +813,112 @@ def clean_speech_bubbles(
             maximum=5000,
         )
         for detection in detections:
-            final_mask = None
-            fill_color_bgr = None
-            is_colored_bubble = False
-            sample_color_bgr: Optional[tuple[int, int, int]] = None
-            text_bbox: Optional[tuple[int, int, int, int]] = None
-            text_color_bgr: Optional[tuple[int, int, int]] = None
-            base_mask = None
-            is_sam_mask = False
-
+            raise_if_cancelled()
+            bbox = detection.get("bbox")
             sam_mask = detection.get("sam_mask")
-            if sam_mask is not None:
+            is_sam_mask = sam_mask is not None
+            if is_sam_mask:
                 base_mask = _normalize_mask(sam_mask)
-                is_sam_mask = True
-                try:
-                    (
-                        final_mask,
-                        fill_color_bgr,
-                        is_colored_bubble,
-                        sample_color_bgr,
-                        text_bbox,
-                        text_color_bgr,
-                    ) = process_single_bubble(
-                        base_mask,
-                        img_gray,
-                        img_height,
-                        img_width,
-                        thresholding_value,
-                        use_otsu_threshold,
-                        effective_roi_shrink_px,
-                        verbose,
-                        detection.get("bbox"),
-                        is_sam=True,
-                        dilation_kernel=dilation_kernel,
-                        constraint_erosion_kernel=constraint_erosion_kernel,
-                        min_contour_area=min_contour_area,
-                        classify_colored=inpaint_colored_bubbles,
-                        neighbor_bboxes=detection.get("conjoined_neighbor_bboxes"),
-                        processing_scale=processing_scale,
-                        image_bgr=image,
-                        auto_threshold=auto_threshold,
-                    )
-                except Exception as e:
-                    retry_success = False
-                    if not use_otsu_threshold and base_mask is not None:
-                        log_message(
-                            f"Standard cleaning failed for {detection.get('bbox')}, retrying with Otsu...",
-                            verbose=verbose,
-                        )
-                        retry_res = retry_cleaning_with_otsu(
-                            image,
-                            {
-                                "base_mask": base_mask,
-                                "bbox": detection.get("bbox"),
-                                "is_sam": True,
-                                "neighbor_bboxes": detection.get(
-                                    "conjoined_neighbor_bboxes"
-                                ),
-                            },
-                            thresholding_value,
-                            roi_shrink_px,
-                            processing_scale,
-                            verbose,
-                            inpaint_colored_bubbles,
-                        )
-                        if retry_res:
-                            final_mask = retry_res["mask"]
-                            fill_color_bgr = retry_res["color"]
-                            sample_color_bgr = retry_res["color"]
-                            is_colored_bubble = retry_res["is_colored"]
-                            text_bbox = retry_res["text_bbox"]
-                            text_color_bgr = retry_res.get("text_color_bgr")
-                            retry_success = True
-                            log_message(
-                                f"Otsu retry successful for {detection.get('bbox')}",
-                                verbose=verbose,
-                            )
-                        else:
-                            log_message(
-                                f"Otsu retry failed for {detection.get('bbox')}",
-                                verbose=verbose,
-                            )
-
-                    if not retry_success:
-                        error_msg = f"Error processing SAM mask for detection {detection.get('bbox')}: {e}"
-                        log_message(error_msg, always_print=True)
-                        continue
             else:
-                if "mask_points" not in detection or not detection["mask_points"]:
-                    log_message(
-                        f"Skipping detection {detection.get('bbox')}: no mask points",
-                        verbose=verbose,
-                    )
+                base_mask = _polygon_mask(detection, img_height, img_width, verbose)
+                if base_mask is None:
                     continue
 
-                try:
-                    points_list = detection["mask_points"]
-                    points = np.array(points_list, dtype=np.float32)
-
-                    if len(points.shape) == 3 and points.shape[1] == 1:
-                        points_int = np.round(points).astype(int)
-                    elif len(points.shape) == 2 and points.shape[1] == 2:
-                        points_int = np.round(points).astype(int).reshape((-1, 1, 2))
-                    else:
-                        log_message(
-                            f"Skipping detection {detection.get('bbox')}: invalid mask format",
-                            verbose=verbose,
-                        )
-                        continue
-
-                    yolo_mask = np.zeros((img_height, img_width), dtype=np.uint8)
-                    cv2.fillPoly(yolo_mask, [points_int], 255)
-                    base_mask = _normalize_mask(yolo_mask)
-
-                    (
-                        final_mask,
-                        fill_color_bgr,
-                        is_colored_bubble,
-                        sample_color_bgr,
-                        text_bbox,
-                        text_color_bgr,
-                    ) = process_single_bubble(
-                        base_mask,
-                        img_gray,
-                        img_height,
-                        img_width,
-                        thresholding_value,
-                        use_otsu_threshold,
-                        effective_roi_shrink_px,
-                        verbose,
-                        detection.get("bbox"),
-                        is_sam=False,
-                        dilation_kernel=dilation_kernel,
-                        constraint_erosion_kernel=constraint_erosion_kernel,
-                        min_contour_area=min_contour_area,
-                        classify_colored=inpaint_colored_bubbles,
-                        neighbor_bboxes=detection.get("conjoined_neighbor_bboxes"),
-                        processing_scale=processing_scale,
-                        image_bgr=image,
-                        auto_threshold=auto_threshold,
+            try:
+                (
+                    final_mask,
+                    fill_color_bgr,
+                    is_colored_bubble,
+                    sample_color_bgr,
+                    text_bbox,
+                    text_color_bgr,
+                    art_mask,
+                ) = process_single_bubble(
+                    base_mask,
+                    img_gray,
+                    img_height,
+                    img_width,
+                    thresholding_value,
+                    use_otsu_threshold,
+                    effective_roi_shrink_px,
+                    verbose,
+                    bbox,
+                    is_sam=is_sam_mask,
+                    dilation_kernel=dilation_kernel,
+                    constraint_erosion_kernel=constraint_erosion_kernel,
+                    min_contour_area=min_contour_area,
+                    classify_colored=inpaint_colored_bubbles,
+                    neighbor_bboxes=detection.get("conjoined_neighbor_bboxes"),
+                    processing_scale=processing_scale,
+                    image_bgr=image,
+                    auto_threshold=auto_threshold,
+                    glyph_prob=glyph_prob,
+                )
+            except Exception as e:
+                retry_res = None
+                if not use_otsu_threshold:
+                    log_message(
+                        f"Standard cleaning failed for {bbox}, retrying with Otsu...",
+                        verbose=verbose,
                     )
+                    retry_res = retry_cleaning_with_otsu(
+                        image,
+                        {
+                            "base_mask": base_mask,
+                            "bbox": bbox,
+                            "is_sam": is_sam_mask,
+                            "neighbor_bboxes": detection.get(
+                                "conjoined_neighbor_bboxes"
+                            ),
+                        },
+                        thresholding_value,
+                        roi_shrink_px,
+                        processing_scale,
+                        verbose,
+                        inpaint_colored_bubbles,
+                        glyph_prob,
+                    )
+                    log_message(
+                        f"Otsu retry {'successful' if retry_res else 'failed'} for {bbox}",
+                        verbose=verbose,
+                    )
+                if not retry_res:
+                    log_message(
+                        f"Error processing {'SAM' if is_sam_mask else 'YOLO'} mask "
+                        f"for detection {bbox}: {e}",
+                        always_print=True,
+                    )
+                    continue
+                final_mask = retry_res["mask"]
+                fill_color_bgr = sample_color_bgr = retry_res["color"]
+                is_colored_bubble = retry_res["is_colored"]
+                text_bbox = retry_res["text_bbox"]
+                text_color_bgr = retry_res.get("text_color_bgr")
+                art_mask = retry_res.get("art_mask")
 
-                except Exception as e:
-                    retry_success = False
-                    if not use_otsu_threshold and base_mask is not None:
-                        log_message(
-                            f"Standard cleaning failed for {detection.get('bbox')}, retrying with Otsu...",
-                            verbose=verbose,
-                        )
-                        retry_res = retry_cleaning_with_otsu(
-                            image,
-                            {
-                                "base_mask": base_mask,
-                                "bbox": detection.get("bbox"),
-                                "is_sam": False,
-                                "neighbor_bboxes": detection.get(
-                                    "conjoined_neighbor_bboxes"
-                                ),
-                            },
-                            thresholding_value,
-                            roi_shrink_px,
-                            processing_scale,
-                            verbose,
-                            inpaint_colored_bubbles,
-                        )
-                        if retry_res:
-                            final_mask = retry_res["mask"]
-                            fill_color_bgr = retry_res["color"]
-                            sample_color_bgr = retry_res["color"]
-                            is_colored_bubble = retry_res["is_colored"]
-                            text_bbox = retry_res["text_bbox"]
-                            text_color_bgr = retry_res.get("text_color_bgr")
-                            retry_success = True
-                            log_message(
-                                f"Otsu retry successful for {detection.get('bbox')}",
-                                verbose=verbose,
-                            )
-                        else:
-                            log_message(
-                                f"Otsu retry failed for {detection.get('bbox')}",
-                                verbose=verbose,
-                            )
+            processed_bubbles.append(
+                {
+                    "mask": final_mask,
+                    "base_mask": base_mask,
+                    "color": sample_color_bgr if sample_color_bgr else fill_color_bgr,
+                    "bbox": bbox,
+                    "is_colored": is_colored_bubble,
+                    "text_bbox": text_bbox,
+                    "text_color_bgr": text_color_bgr,
+                    "art_mask": art_mask,
+                    "is_sam": is_sam_mask,
+                    "inpainted": False,
+                }
+            )
+            log_message(f"Detection {bbox}: processed successfully", verbose=verbose)
 
-                    if not retry_success:
-                        error_msg = f"Error processing YOLO mask for detection {detection.get('bbox')}: {e}"
-                        log_message(error_msg, always_print=True)
-                        continue
-
-            if final_mask is not None and fill_color_bgr is not None:
-                rotation_deg = 0.0
-                if auto_rotate_text:
-                    # 1. Primary: Extract text ink strictly inside the bubble interior
-                    try:
-                        bbox = detection.get("bbox")
-                        if bbox is not None:
-                            bx1, by1, bx2, by2 = [int(round(c)) for c in bbox]
-                            bx1, by1 = max(0, bx1), max(0, by1)
-                            bx2, by2 = min(img_width, bx2), min(img_height, by2)
-                            bw, bh = bx2 - bx1, by2 - by1
-                            if bw >= 20 and bh >= 20:
-                                crop_bgr = image[by1:by2, bx1:bx2]
-                                crop_gray = img_gray[by1:by2, bx1:bx2]
-
-                                # Get interior bubble mask
-                                if final_mask is not None:
-                                    int_mask = final_mask[by1:by2, bx1:bx2]
-                                elif base_mask is not None:
-                                    int_mask = base_mask[by1:by2, bx1:bx2]
-                                else:
-                                    _, white_int = cv2.threshold(crop_gray, 180, 255, cv2.THRESH_BINARY)
-                                    cnts, _ = cv2.findContours(white_int, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                                    int_mask = np.zeros_like(crop_gray)
-                                    if cnts:
-                                        cv2.drawContours(int_mask, [max(cnts, key=cv2.contourArea)], -1, 255, -1)
-
-                                # Intersect with actual bright pixels inside bubble to exclude black boundary stroke & spikes
-                                white_pixels = (crop_gray > 160).astype(np.uint8) * 255
-                                clean_interior = cv2.bitwise_and(int_mask, white_pixels)
-                                cnts_clean, _ = cv2.findContours(clean_interior, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                                if cnts_clean:
-                                    largest_int = max(cnts_clean, key=cv2.contourArea)
-                                    ref_mask = np.zeros_like(crop_gray)
-                                    cv2.drawContours(ref_mask, [largest_int], -1, 255, -1)
-
-                                    k_size = max(5, int(min(bw, bh) * 0.025))
-                                    eroded_int = cv2.erode(
-                                        ref_mask,
-                                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size)),
-                                        iterations=1,
-                                    )
-
-                                    # Dark text ink inside the eroded white interior
-                                    ink = (crop_gray < 140) & (eroded_int == 255)
-                                    ys, xs = np.where(ink)
-                                    if len(xs) >= 20:
-                                        tx1, tx2 = int(np.min(xs)), int(np.max(xs))
-                                        ty1, ty2 = int(np.min(ys)), int(np.max(ys))
-                                        if (tx2 - tx1) >= 15 and (ty2 - ty1) >= 15:
-                                            text_crop = crop_bgr[ty1:ty2, tx1:tx2]
-                                            angle_cand, tilt_conf, _, _ = detect_crop_tilt_angle(
-                                                text_crop, is_dark_text=True
-                                            )
-                                            # Dual-Consensus Tilt Guard: verify text tilt with bubble geometry
-                                            bubble_ref_mask = int_mask if int_mask is not None else ref_mask
-                                            rotation_deg = estimate_bubble_orientation_angle(
-                                                bubble_ref_mask,
-                                                raw_text_tilt_deg=float(angle_cand),
-                                                raw_text_conf=float(tilt_conf),
-                                                min_tilt_threshold_deg=8.5,
-                                                max_tilt_threshold_deg=25.0,
-                                            )
-                                            if rotation_deg != 0.0:
-                                                log_message(
-                                                    f"Detection {detection.get('bbox')}: bubble tilt verified {rotation_deg:.1f}° (text conf: {tilt_conf:.2f})",
-                                                    verbose=verbose,
-                                                )
-                                            else:
-                                                log_message(
-                                                    f"Detection {detection.get('bbox')}: upright bubble snapped to 0.0° (raw text tilt: {angle_cand:.1f}°)",
-                                                    verbose=verbose,
-                                                )
-                    except Exception as e:
-                        log_message(
-                            f"Text tilt detection failed for {detection.get('bbox')}: {e}",
-                            verbose=verbose,
-                        )
-
-                processed_bubbles.append(
-                    {
-                        "mask": final_mask,
-                        "base_mask": base_mask,
-                        "color": (
-                            sample_color_bgr if sample_color_bgr else fill_color_bgr
-                        ),
-                        "bbox": detection.get("bbox"),
-                        "is_colored": is_colored_bubble,
-                        "text_bbox": text_bbox,
-                        "text_color_bgr": text_color_bgr,
-                        "is_sam": is_sam_mask,
-                        "inpainted": False,
-                        "rotation_deg": rotation_deg,
-                        "do_like_osb": bool(detection.get("do_like_osb", False)),
-                    }
-                )
-                log_message(
-                    f"Detection {detection.get('bbox')}: processed successfully",
-                    verbose=verbose,
-                )
-
-        # Optional Flux inpainting for colored bubbles or [Do_like_OSB] bubbles
-        has_do_like_osb = any(b.get("do_like_osb", False) for b in processed_bubbles)
-        if inpaint_method not in ("opencv", "none") or has_do_like_osb:
+        if inpaint_colored_bubbles and inpaint_method not in ("opencv", "none"):
             colored_bubbles = [
-                b for b in processed_bubbles
-                if (inpaint_colored_bubbles and b.get("is_colored", False) and inpaint_method not in ("opencv", "none")) or b.get("do_like_osb", False)
+                b for b in processed_bubbles if b.get("is_colored", False)
             ]
-            if colored_bubbles and inpaint_method == "opencv":
+            if colored_bubbles:
                 log_message(
-                    f"Inpainting {len(colored_bubbles)} colored/do_like_osb bubbles with OpenCV (fast mode)",
-                    always_print=True,
-                )
-                for idx, bubble_info in enumerate(colored_bubbles):
-                    mask_np = bubble_info.get("base_mask")
-                    if mask_np is None:
-                        mask_np = bubble_info["mask"]
-                    b_color = bubble_info.get("color")
-                    if b_color is None:
-                        masked_px = cleaned_image[mask_np > 0]
-                        b_color = tuple(int(c) for c in np.median(masked_px, axis=0)) if len(masked_px) > 0 else (128, 128, 128)
-                    # Erode slightly to preserve sharp outer contour/border of leaf & bubble
-                    inner_mask = cv2.erode(mask_np.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=2)
-                    if np.any(inner_mask > 0):
-                        cleaned_image[inner_mask > 0] = b_color
-                    else:
-                        cleaned_image[mask_np > 0] = b_color
-                    bubble_info["inpainted"] = True
-            elif colored_bubbles:
-                log_message(
-                    f"Inpainting {len(colored_bubbles)} colored/do_like_osb bubbles with Flux",
+                    f"Inpainting {len(colored_bubbles)} colored bubbles with Flux",
                     always_print=True,
                 )
                 pil_working = Image.fromarray(
@@ -1116,82 +929,43 @@ def clean_speech_bubbles(
                     if flux_seed == -1
                     else max(0, int(flux_seed))
                 )
-                temp_files = []
                 try:
-                    eff_method = inpaint_method
-                    if eff_method in ("opencv", "none"):
-                        eff_method = "flux_klein_4b"
-
-                    if eff_method in ("flux_klein_9b", "flux_klein_4b", "flux_dev", "sd_inpainting"):
-                        backend = flux_backend
-                        variant = {
-                            "flux_klein_9b": "9b",
-                            "flux_klein_4b": "4b",
-                            "flux_dev": "dev",
-                            "sd_inpainting": "sd_inpainting",
-                        }[eff_method]
-                        inpainter = FluxKleinInpainter(
-                            variant=variant,
-                            device=device,
-                            huggingface_token=flux_hf_token,
-                            num_inference_steps=int(flux_num_inference_steps),
-                            low_vram=flux_low_vram,
-                            luminance_correction=flux_luminance_correction,
-                            upscale_small_crops=flux_upscale_small_crops,
-                            backend=backend,
-                            sdcpp_cache_mode=flux_sdcpp_cache_mode,
-                            sdcpp_diffusion_quant=flux_sdcpp_diffusion_quant,
-                            sdcpp_text_encoder_quant=flux_sdcpp_text_encoder_quant,
-                            verbose=verbose,
-                            cloudflare_accounts=cloudflare_accounts,
-                            colab_server_url=colab_server_url,
-                        )
-                    else:
-                        # Default to Flux Kontext
-                        low_vram = flux_low_vram if flux_backend == "sdnq" else False
-                        inpainter = FluxKontextInpainter(
-                            device=device,
-                            huggingface_token=flux_hf_token,
-                            num_inference_steps=int(flux_num_inference_steps),
-                            residual_diff_threshold=float(flux_residual_diff_threshold),
-                            backend=flux_backend,
-                            low_vram=low_vram,
-                            sdcpp_cache_mode=flux_sdcpp_cache_mode,
-                            sdcpp_diffusion_quant=flux_sdcpp_diffusion_quant,
-                            sdcpp_text_encoder_quant=flux_sdcpp_text_encoder_quant,
-                        )
-                    eff_coordinator = request_coordinator
-                    if eff_coordinator is None and len(colored_bubbles) > 1:
-                        auto_cap = 1
-                        if flux_backend == "remote_colab" and colab_server_url:
-                            from .remote_client import _GLOBAL_SERVER_CAPACITY
-                            colab_urls = [
-                                u.strip() for u in colab_server_url.replace(",", "\n").replace(";", "\n").splitlines()
-                                if u.strip().startswith("http")
-                            ]
-                            auto_cap = sum(_GLOBAL_SERVER_CAPACITY.get(u, 1) for u in colab_urls)
-                        elif flux_backend == "cloudflare" and cloudflare_accounts:
-                            auto_cap = max(1, len(cloudflare_accounts))
-
-                        if auto_cap > 1:
-                            from ..batch_coordinator import BatchRequestCoordinator
-                            eff_coordinator = BatchRequestCoordinator(max_requests=auto_cap)
-
-                    if eff_coordinator is not None and len(colored_bubbles) > 1:
+                    inpainter = make_flux_inpainter(
+                        inpaint_method,
+                        device=device,
+                        huggingface_token=flux_hf_token,
+                        num_inference_steps=flux_num_inference_steps,
+                        backend=flux_backend,
+                        low_vram=flux_low_vram,
+                        residual_diff_threshold=flux_residual_diff_threshold,
+                        luminance_correction=flux_luminance_correction,
+                        upscale_small_crops=flux_upscale_small_crops,
+                        sdcpp_cache_mode=flux_sdcpp_cache_mode,
+                        sdcpp_diffusion_quant=flux_sdcpp_diffusion_quant,
+                        sdcpp_text_encoder_quant=flux_sdcpp_text_encoder_quant,
+                        verbose=verbose,
+                    )
+                    if request_coordinator is not None and len(colored_bubbles) > 1:
                         pil_working = _inpaint_colored_bubbles_with_coordinator(
                             pil_working,
                             colored_bubbles,
                             inpainter,
                             base_seed,
                             verbose,
-                            eff_coordinator,
+                            request_coordinator,
+                            glyph_map,
+                            inpaint_method,
+                            flux_preserve_art,
                         )
                     else:
                         for idx, bubble_info in enumerate(colored_bubbles):
-                            mask_np = bubble_info.get("base_mask")
-                            if mask_np is None:
-                                mask_np = bubble_info["mask"]
+                            raise_if_cancelled()
+                            mask_np = bubble_info["mask"]
                             mask_bool = mask_np.astype(bool)
+                            inpaint_mask = _bubble_inpaint_mask(
+                                mask_bool, glyph_map, inpaint_method
+                            )
+                            before = pil_working
                             region_seed = (
                                 base_seed + idx if base_seed > 0 else base_seed
                             )
@@ -1206,7 +980,7 @@ def clean_speech_bubbles(
                                     pil_working = request_coordinator.run(
                                         inpaint_call,
                                         pil_working,
-                                        mask_bool,
+                                        inpaint_mask,
                                         seed=region_seed,
                                         verbose=verbose,
                                         ocr_params=ocr_params,
@@ -1214,15 +988,25 @@ def clean_speech_bubbles(
                                 else:
                                     pil_working = inpaint_call(
                                         pil_working,
-                                        mask_bool,
+                                        inpaint_mask,
                                         seed=region_seed,
                                         verbose=verbose,
                                         ocr_params=ocr_params,
                                     )
+                                pil_working = _composite_bubble(
+                                    before,
+                                    pil_working,
+                                    mask_bool,
+                                    glyph_map,
+                                    inpaint_method,
+                                    flux_preserve_art,
+                                )
                                 bubble_info["inpainted"] = True
                                 _resample_inpainted_bubble_color(
                                     pil_working, bubble_info, mask_bool
                                 )
+                            except CancellationError:
+                                raise
                             except Exception as e:
                                 log_message(
                                     f"Flux inpainting failed for bubble {bbox_tuple}: {e}; falling back to standard fill",
@@ -1230,52 +1014,16 @@ def clean_speech_bubbles(
                                 )
                                 continue
 
-                            # Save intermediate result to disk to free memory when multiple regions
-                            if idx < len(colored_bubbles) - 1:
-                                temp_file = None
-                                try:
-                                    temp_fd, temp_file = tempfile.mkstemp(suffix=".png")
-                                    os.close(temp_fd)
-                                    pil_working.save(temp_file, format="PNG")
-                                    log_message(
-                                        "Saved intermediate inpainting result to disk",
-                                        verbose=verbose,
-                                    )
-                                    temp_files.append(temp_file)
-                                    with Image.open(temp_file) as img_tmp:
-                                        img_tmp.load()
-                                        pil_working = img_tmp.copy()
-                                    gc.collect()
-                                except Exception as e:
-                                    log_message(
-                                        f"Warning: Failed to save intermediate inpainting result: {e}",
-                                        verbose=verbose,
-                                    )
-                                    if temp_file and temp_file in temp_files:
-                                        temp_files.remove(temp_file)
-                                    # fall through with in-memory image
-
                     cleaned_image = cv2.cvtColor(
                         np.array(pil_working.convert("RGB")), cv2.COLOR_RGB2BGR
                     )
+                except CancellationError:
+                    raise
                 except Exception as e:
                     log_message(
                         f"Flux inpainting aborted; falling back to standard fill: {e}",
                         always_print=True,
                     )
-                finally:
-                    for temp_file in temp_files:
-                        if temp_file and os.path.exists(temp_file):
-                            try:
-                                os.remove(temp_file)
-                            except Exception:
-                                pass
-            elif colored_bubbles:
-                log_message(
-                    "Colored bubbles detected but Flux inpainting skipped "
-                    "(missing Hugging Face token); falling back to standard fill",
-                    always_print=True,
-                )
 
         # Group masks by color for efficient batch processing (skip already inpainted regions)
         if processed_bubbles:
@@ -1286,7 +1034,10 @@ def clean_speech_bubbles(
                 color_key = bubble_info["color"]
                 if color_key not in color_groups:
                     color_groups[color_key] = []
-                color_groups[color_key].append(bubble_info["mask"])
+                mask = bubble_info["mask"]
+                if bubble_info.get("art_mask") is not None:
+                    mask = np.where(bubble_info["art_mask"], 0, mask).astype(np.uint8)
+                color_groups[color_key].append(mask)
 
             for color_bgr, masks in color_groups.items():
                 combined_mask = np.bitwise_or.reduce(masks)
@@ -1302,10 +1053,12 @@ def clean_speech_bubbles(
             f"Cleaned {len(processed_bubbles)} speech bubbles", always_print=True
         )
         return cleaned_image, processed_bubbles
-    except IOError as e:
-        raise ImageProcessingError(f"Error loading image {image_input}: {str(e)}")
+    except OSError as e:
+        raise ImageProcessingError(f"Error loading image {image_input}: {e!s}") from e
+    except CancellationError:
+        raise
     except Exception as e:
-        raise CleaningError(f"Error cleaning speech bubbles: {str(e)}")
+        raise CleaningError(f"Error cleaning speech bubbles: {e!s}") from e
 
 
 def retry_cleaning_with_otsu(
@@ -1316,7 +1069,8 @@ def retry_cleaning_with_otsu(
     processing_scale: float = 1.0,
     verbose: bool = False,
     classify_colored: bool = False,
-) -> Optional[dict]:
+    glyph_prob: np.ndarray | None = None,
+) -> dict | None:
     """
     Retry cleaning for a single bubble using Otsu thresholding.
 
@@ -1385,6 +1139,7 @@ def retry_cleaning_with_otsu(
             neighbor_bboxes=bubble_info.get("neighbor_bboxes"),
             processing_scale=processing_scale,
             image_bgr=image_bgr,
+            glyph_prob=glyph_prob,
         )
     except CleaningError as e:
         log_message(
@@ -1409,6 +1164,7 @@ def retry_cleaning_with_otsu(
         sample_color_bgr,
         text_bbox,
         text_color_bgr,
+        art_mask,
     ) = result
 
     bubble_color = sample_color_bgr if sample_color_bgr else fill_color_bgr
@@ -1418,24 +1174,6 @@ def retry_cleaning_with_otsu(
         verbose=verbose,
     )
 
-    rotation_deg = bubble_info.get("rotation_deg")
-    if rotation_deg is None:
-        rotation_deg = 0.0
-        if text_bbox is not None:
-            try:
-                tx1, ty1, tx2, ty2 = text_bbox
-                if (tx2 - tx1) >= 12 and (ty2 - ty1) >= 12:
-                    text_crop = image[ty1:ty2, tx1:tx2]
-                    angle_cand, tilt_conf, _, _ = detect_crop_tilt_angle(
-                        text_crop, is_dark_text=True
-                    )
-                    if tilt_conf >= 0.5 and 3.0 <= abs(angle_cand) <= 25.0:
-                        rotation_deg = float(angle_cand)
-            except Exception:
-                pass
-        # Mask boundary rotation fallback intentionally omitted:
-        # oval/elliptical bubble masks must not rotate upright dialogue text.
-
     return {
         "mask": final_mask,
         "base_mask": _normalize_mask(base_mask),
@@ -1444,6 +1182,6 @@ def retry_cleaning_with_otsu(
         "is_colored": is_colored_bubble,
         "text_bbox": text_bbox,
         "text_color_bgr": text_color_bgr,
+        "art_mask": art_mask,
         "is_sam": bubble_info.get("is_sam", False),
-        "rotation_deg": rotation_deg,
     }
