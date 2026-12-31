@@ -170,8 +170,11 @@ def save_image_with_compression(
         raise ImageProcessingError(f"Failed to save image to {output_path}") from e
 
 
-# How far from the paper level a pixel must be to count as ink
+# How far from the paper level a pixel must be to count as ink. Full-width glyphs use a
+# fainter level so light gray thin strokes (e.g. Mincho on small JPEGs) don't split them;
+# letters don't split, so for them it would only add anti-aliased fringe.
 GLYPH_INK_CONTRAST = 0.55
+GLYPH_INK_CONTRAST_FULL_WIDTH = 0.25
 GLYPH_MIN_PART_AREA = 6  # Smaller ink specks are noise
 
 
@@ -203,10 +206,11 @@ def estimate_glyph_size(
 
     crop = gray[y1:y2, x1:x2]
     paper = float(np.median(crop[interior]))
+    contrast = GLYPH_INK_CONTRAST_FULL_WIDTH if full_width else GLYPH_INK_CONTRAST
     if paper < 128:
-        ink = crop > paper + GLYPH_INK_CONTRAST * (255 - paper)
+        ink = crop > paper + contrast * (255 - paper)
     else:
-        ink = crop < paper * (1 - GLYPH_INK_CONTRAST)
+        ink = crop < paper * (1 - contrast)
 
     _, _, stats, _ = cv2.connectedComponentsWithStats(
         (ink & interior).astype(np.uint8), 8
@@ -220,6 +224,31 @@ def estimate_glyph_size(
     if full_width:
         sizes = np.maximum(sizes, parts[:, cv2.CC_STAT_WIDTH])
     return float(np.percentile(sizes, 90)), len(parts)
+
+
+def _edge_distance_map(cleaned_mask: np.ndarray) -> np.ndarray:
+    """Distance from each mask pixel to the nearest non-mask pixel or image edge."""
+    if cleaned_mask.ndim == 3:
+        cleaned_mask = cleaned_mask[:, :, 0]
+    mask_u8 = (cleaned_mask > 0).astype(np.uint8) * 255
+    distance_map = np.zeros(mask_u8.shape, dtype=np.float32)
+    x, y, w, h = cv2.boundingRect(mask_u8)
+    if w == 0 or h == 0:
+        return distance_map
+    # Transform only the bounding box inside a zero ring so image edges stay hard boundaries
+    padded_crop = np.zeros((h + 2, w + 2), dtype=np.uint8)
+    padded_crop[1:-1, 1:-1] = mask_u8[y : y + h, x : x + w]
+    distance_map[y : y + h, x : x + w] = cv2.distanceTransform(
+        padded_crop, cv2.DIST_L2, cv2.DIST_MASK_PRECISE
+    )[1:-1, 1:-1]
+    return distance_map
+
+
+def padded_safe_area_mask(
+    cleaned_mask: np.ndarray, padding_pixels: float
+) -> np.ndarray:
+    """Mask (0/255) of the bubble pixels at least padding_pixels from its outline."""
+    return (_edge_distance_map(cleaned_mask) >= padding_pixels).astype(np.uint8) * 255
 
 
 def calculate_centroid_expansion_box(
@@ -288,16 +317,7 @@ def calculate_centroid_expansion_box(
         else:
             healed_mask = mask_2d
 
-        # Treat image edges as hard boundaries. Without this, bubbles touching the border
-        # get inflated distance values, pushing the anchor to the edge and collapsing the safe area.
-        padded_mask = np.zeros(
-            (healed_mask.shape[0] + 2, healed_mask.shape[1] + 2), dtype=np.uint8
-        )
-        padded_mask[1:-1, 1:-1] = healed_mask
-        distance_map_padded = cv2.distanceTransform(
-            padded_mask, cv2.DIST_L2, cv2.DIST_MASK_PRECISE
-        )
-        distance_map = distance_map_padded[1:-1, 1:-1]
+        distance_map = _edge_distance_map(healed_mask)
         safe_area_mask = (distance_map >= padding_pixels).astype(np.uint8) * 255
 
         if not np.any(safe_area_mask):
