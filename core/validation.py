@@ -3,6 +3,7 @@ from typing import Any, Dict, Tuple, Union
 
 from core.config import MangaTranslatorConfig, RenderingConfig, TranslationConfig
 from utils.exceptions import ValidationError
+from utils.model_metadata import API_INPAINTING_PROVIDERS
 
 SETTING_CONSTRAINTS: Dict[str, Tuple[float, float]] = {
     "confidence": (0.1, 1.0),
@@ -334,8 +335,20 @@ def validate_config(config: MangaTranslatorConfig) -> None:
     validate_mutually_exclusive_modes(
         config.cleaning_only, config.upscaling_only, config.test_mode
     )
+    method = config.outside_text.inpainting_method
+    if config.outside_text.enabled and method == "api" and not config.upscaling_only:
+        if config.outside_text.api_provider not in API_INPAINTING_PROVIDERS:
+            raise ValidationError(
+                f"Unsupported OSB API provider '{config.outside_text.api_provider}'. "
+                f"Choose one of: {', '.join(API_INPAINTING_PROVIDERS)}."
+            )
+        if not (config.outside_text.api_model or "").strip():
+            raise ValidationError(
+                f"An OSB API model ID is required when using {config.outside_text.api_provider} "
+                "for API inpainting."
+            )
     if (
-        config.outside_text.inpainting_method in ("flux_klein_9b", "flux_klein_4b")
+        method in ("flux_klein_9b", "flux_klein_4b")
         and config.outside_text.flux_backend == "nunchaku"
     ):
         raise ValidationError("Nunchaku backend is only supported with Flux.1 Kontext.")

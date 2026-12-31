@@ -7,6 +7,46 @@ from core.device import get_best_device
 from core.llm_defaults import DEFAULT_LLM_PROVIDER, get_provider_sampling_defaults
 
 
+def get_provider_api_key(translation_cfg: "TranslationConfig", provider: str) -> str:
+    """Return the first configured or environment API key for `provider`, or ""."""
+    import os
+
+    key_map = {
+        "Google": ("google_api_key", ("GOOGLE_API_KEY", "GEMINI_API_KEY")),
+        "OpenAI": ("openai_api_key", ("OPENAI_API_KEY",)),
+        "OpenRouter": ("openrouter_api_key", ("OPENROUTER_API_KEY",)),
+        "Anthropic": ("anthropic_api_key", ("ANTHROPIC_API_KEY",)),
+        "SpaceXAI": ("xai_api_key", ("SPACEXAI_API_KEY", "XAI_API_KEY")),
+        "Meta Model": ("meta_api_key", ("META_MODEL_API_KEY", "META_API_KEY")),
+        "DeepSeek": ("deepseek_api_key", ("DEEPSEEK_API_KEY",)),
+        "Z.ai": ("zai_api_key", ("ZAI_API_KEY",)),
+        "Moonshot AI": ("moonshot_api_key", ("MOONSHOT_API_KEY",)),
+        "Xiaomi MiMo": ("mimo_api_key", ("MIMO_API_KEY",)),
+        "QwenCloud": ("qwencloud_api_key", ("QWENCLOUD_API_KEY", "QWEN_API_KEY")),
+        "OpenCode": (
+            "opencode_api_key",
+            ("OPENCODE_API_KEY", "OPENCODE_ZEN_API_KEY", "OPENCODE_GO_API_KEY"),
+        ),
+        "OpenAI-Compatible": (
+            "openai_compatible_api_key",
+            ("OPENAI_COMPATIBLE_API_KEY",),
+        ),
+    }
+    entry = key_map.get(provider)
+    if not entry:
+        return ""
+    attr_name, env_names = entry
+    raw = getattr(translation_cfg, attr_name, "") or ""
+    if not raw.strip():
+        raw = next((v for name in env_names if (v := os.environ.get(name))), "")
+    # Google key fields in this fork may store newline-separated keys for rotation
+    for line in str(raw).splitlines():
+        candidate = line.strip()
+        if candidate:
+            return candidate
+    return ""
+
+
 @dataclass
 class DetectionConfig:
     """Configuration for speech bubble detection."""
@@ -150,8 +190,10 @@ class OutsideTextConfig:
     seed: int = 1  # -1 = random
     huggingface_token: str = ""  # Required for Flux Kontext model downloads
     inpainting_method: str = (
-        "flux_klein_4b"  # flux_klein_9b, flux_klein_4b, flux_dev, sd_inpainting, flux_kontext, opencv, none
+        "flux_klein_4b"  # flux_klein_9b, flux_klein_4b, flux_dev, sd_inpainting, flux_kontext, lama_manga, api, opencv, none
     )
+    api_provider: str = "Google"  # Google, OpenAI, OpenRouter
+    api_model: str = "gemini-nano-banana-3"
     flux_backend: str = "sdnq"  # "sdcpp", "sdnq", "nunchaku" (Kontext only), "cloudflare", "remote_colab"
     cloudflare_accounts: str = ""  # Multi-line ACCOUNT_ID:API_TOKEN for Cloudflare Workers AI
     colab_server_url: str = ""  # URL of remote Colab inpainting server (e.g. https://xxx.trycloudflare.com)

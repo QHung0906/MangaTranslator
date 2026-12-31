@@ -224,6 +224,9 @@ KLEIN_PIPELINE_METHODS = (
     "qwen_image_2_1_turbo",
 )
 
+# API image-editing providers supported for OSB inpainting
+API_INPAINTING_PROVIDERS = ("Google", "OpenAI", "OpenRouter")
+
 
 def flux_method_backends(model_key: str) -> tuple[str, ...]:
     """Backends of a diffusion inpainting method; empty for LaMa, OpenCV, and none."""

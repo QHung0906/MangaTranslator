@@ -723,9 +723,30 @@ def main():
     parser.add_argument(
         "--osb-inpainting-method",
         type=str,
-        choices=["flux_klein_9b", "flux_klein_4b", "flux_kontext", "opencv", "none"],
+        choices=[
+            "flux_klein_9b",
+            "flux_klein_4b",
+            "flux_kontext",
+            "lama_manga",
+            "api",
+            "opencv",
+            "none",
+        ],
         default="flux_klein_4b",
         help="Inpainting method for outside text removal.",
+    )
+    parser.add_argument(
+        "--osb-api-provider",
+        type=str,
+        choices=["Google", "OpenAI", "OpenRouter"],
+        default="Google",
+        help="API provider when --osb-inpainting-method is 'api'.",
+    )
+    parser.add_argument(
+        "--osb-api-model",
+        type=str,
+        default="gemini-nano-banana-3",
+        help="Image-editing model ID when --osb-inpainting-method is 'api'.",
     )
     parser.add_argument(
         "--osb-flux-backend",
@@ -1405,6 +1426,8 @@ def main():
             min_area_ignore_ratio=args.osb_min_area_ignore_ratio,
             huggingface_token=args.osb_hf_token or os.environ.get("HF_TOKEN", ""),
             inpainting_method=args.osb_inpainting_method,
+            api_provider=args.osb_api_provider,
+            api_model=args.osb_api_model,
             flux_backend=args.osb_flux_backend,
             flux_low_vram=args.osb_flux_low_vram,
             flux_sdcpp_cache_mode=args.osb_flux_sdcpp_cache_mode,

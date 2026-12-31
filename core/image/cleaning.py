@@ -749,6 +749,9 @@ def clean_speech_bubbles(
     request_coordinator: Any | None = None,
     flux_preserve_art: bool = True,
     glyph_map: PageGlyphMap | None = None,
+    api_provider: str = "Google",
+    api_model: str = "",
+    api_key: str = "",
     **kwargs,
 ):
     """
@@ -989,6 +992,9 @@ def clean_speech_bubbles(
                         sdcpp_cache_mode=flux_sdcpp_cache_mode,
                         sdcpp_diffusion_quant=flux_sdcpp_diffusion_quant,
                         sdcpp_text_encoder_quant=flux_sdcpp_text_encoder_quant,
+                        api_provider=api_provider,
+                        api_model=api_model,
+                        api_key=api_key,
                         verbose=verbose,
                     )
                     if request_coordinator is not None and len(colored_bubbles) > 1:

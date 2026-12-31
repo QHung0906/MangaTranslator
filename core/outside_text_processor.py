@@ -20,20 +20,25 @@ from core.batch_coordinator import (
     partition_non_overlapping_waves,
     paste_image_region,
 )
-from core.config import MangaTranslatorConfig
+from core.config import MangaTranslatorConfig, get_provider_api_key
 from core.image.glyph_mask import (
     COMPOSITE_LOW_THRESHOLD,
     THRESHOLD as GLYPH_THRESHOLD,
     glyph_dilation_radius,
     group_glyphs,
     verified_glyph_box,
+    verified_glyph_boxes,
     texts_sharing_detections,
     composite_glyphs,
     refine_mask_to_glyphs,
 )
 from core.image.page_glyph_map import PageGlyphMap
 from core.image.image_utils import cv2_to_pil, pil_to_cv2, process_bubble_image_cached
-from core.image.inpainting import FluxKleinInpainter, FluxKontextInpainter
+from core.image.inpainting import (
+    FluxKleinInpainter,
+    FluxKontextInpainter,
+    make_flux_inpainter,
+)
 from core.image.ocr_detection import OutsideTextDetector, extract_text_with_manga_ocr
 from core.image.tilt_detection import (
     compute_effective_tilt_angle,
@@ -53,6 +58,7 @@ OSB_WHITE_SNAP_THRESH = 245
 OSB_BLACK_SNAP_THRESH = 10
 OSB_COLOR_PAGE_MIN_FRACTION = 0.05
 OSB_GLYPH_HUE_MIN_SHARE = 0.6
+OSB_GLYPH_HUE_WINDOW_HALF_WIDTH = 6
 OSB_RECOVERY_CONFIDENCE = 0.2
 OSB_RECOVERY_REFERENCE_CONFIDENCE = 0.5
 
@@ -447,8 +453,74 @@ def _glyph_hue(
         return None
 
     chromatic_rgb = glyph_pixels[chromatic_mask]
-    median_rgb = np.median(chromatic_rgb, axis=0).astype(int)
+    hues = hsv[..., 0][chromatic_mask]
+    hist = np.bincount(hues, minlength=180)
+    half_w = OSB_GLYPH_HUE_WINDOW_HALF_WIDTH
+    padded = np.concatenate([hist[-half_w:], hist, hist[:half_w]])
+    csum = np.cumsum(np.insert(padded, 0, 0))
+    win_sums = csum[2 * half_w + 1 :] - csum[: -(2 * half_w + 1)]
+    peak_h = int(np.argmax(win_sums))
+    dh = np.abs(hues.astype(np.int16) - peak_h)
+    in_peak = np.minimum(dh, 180 - dh) <= half_w
+    median_rgb = np.median(chromatic_rgb[in_peak], axis=0).astype(int)
     return (int(median_rgb[0]), int(median_rgb[1]), int(median_rgb[2]))
+
+
+def _detect_monochrome_outline_for_colored_text(
+    pil_image: Image.Image,
+    text_bounds: tuple[int, int, int, int],
+    glyph_prob: np.ndarray,
+) -> tuple[int, int, int] | None:
+    """Detect a black or white outline wrapping colored-filled OSB letters."""
+    x0, y0, x1, y1 = [int(c) for c in text_bounds]
+    img_w, img_h = pil_image.size
+    pad = 12
+    px0, py0 = max(0, x0 - pad), max(0, y0 - pad)
+    px1, py1 = min(img_w, x1 + pad), min(img_h, y1 + pad)
+    if px1 <= px0 or py1 <= py0:
+        return None
+    rgb = np.array(pil_image.crop((px0, py0, px1, py1)).convert("RGB"))
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+
+    letters = glyph_prob[py0:py1, px0:px1] > GLYPH_THRESHOLD
+    if letters.sum() < 100:
+        return None
+    fill = letters & (hsv[..., 1] >= 60) & (hsv[..., 2] >= 60)
+    if fill.sum() < 40:
+        return None
+
+    ring_r = max(3, min(10, round(min(img_w, img_h) * 0.004)))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * ring_r + 1, 2 * ring_r + 1))
+    outline_ring = (cv2.dilate(fill.astype(np.uint8), k) > 0) & (~fill)
+    ring_area = float(outline_ring.sum())
+    if ring_area < 40:
+        return None
+
+    k_far = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (4 * ring_r + 1, 4 * ring_r + 1)
+    )
+    far_bg = ~(cv2.dilate(fill.astype(np.uint8), k_far) > 0)
+    far_bg_gray = float(np.median(gray[far_bg])) if far_bg.sum() >= 20 else None
+
+    # Do not filter dark_ring by HSV saturation: near-black JPEG pixels around vivid
+    # red/yellow fills still carry high HSV saturation.
+    dark_ring = outline_ring & (gray < 75)
+    white_ring = outline_ring & (gray > 190) & (hsv[..., 1] <= 55)
+    dark_share = float(dark_ring.sum()) / ring_area
+    white_share = float(white_ring.sum()) / ring_area
+    dark_in_letters = float((dark_ring & letters).sum()) / ring_area
+    white_in_letters = float((white_ring & letters).sum()) / ring_area
+
+    if dark_share >= 0.55 and (
+        (far_bg_gray is not None and far_bg_gray >= 100.0) or dark_in_letters >= 0.30
+    ):
+        return (0, 0, 0)
+    if white_share >= 0.55 and (
+        (far_bg_gray is not None and far_bg_gray <= 155.0) or white_in_letters >= 0.30
+    ):
+        return (255, 255, 255)
+    return None
 
 
 def _recover_missed_osb_text(
@@ -498,8 +570,19 @@ def _recover_missed_osb_text(
             continue
 
         near_res = detector.detect_text_near(pil_image, gbox, confidence=recovery_conf)
-        for res in near_res:
-            bbox, conf = res
+        if not near_res:
+            continue
+        near_boxes = [res[0] for res in near_res]
+        max_conf = max(res[1] for res in near_res)
+        split_boxes = (
+            verified_glyph_boxes(group, near_boxes)
+            if hasattr(group, "components")
+            else []
+        )
+        candidates = (
+            [(sb, max_conf) for sb in split_boxes] if split_boxes else list(near_res)
+        )
+        for bbox, conf in candidates:
             if any(_overlap(bbox, kbox) > 0.3 for kbox in known_boxes):
                 continue
             recovered.append((bbox, conf))
@@ -547,6 +630,8 @@ def _build_outside_text_data(
     cv2_ext: str,
     config: MangaTranslatorConfig,
     verbose: bool,
+    glyph_map: Optional[PageGlyphMap] = None,
+    bubble_mask: Optional[np.ndarray] = None,
 ) -> List[Dict[str, Any]]:
     outside_text_data = []
     original_cv_image = cv2.cvtColor(np.array(pil_image), cv2.COLOR_RGB2BGR)
@@ -636,12 +721,22 @@ def _build_outside_text_data(
             rx1, ry1, rx2, ry2 = raw_bbox_tuple
             raw_crop_cv = original_cv_image[ry1:ry2, rx1:rx2]
             if raw_crop_cv.size > 0:
+                glyph_prob = None if glyph_map is None else glyph_map.get()
+                ink_mask = None
+                if glyph_prob is not None:
+                    ink_mask = glyph_prob[ry1:ry2, rx1:rx2] > GLYPH_THRESHOLD
+                    if (
+                        bubble_mask is not None
+                        and bubble_mask.shape == glyph_prob.shape[:2]
+                    ):
+                        ink_mask = ink_mask & ~bubble_mask[ry1:ry2, rx1:rx2]
                 angle_deg, tilt_conf, obb_dims, tilt_axis = detect_crop_tilt_angle(
                     crop_cv=raw_crop_cv,
                     is_dark_text=original_text_colors.get(raw_bbox_tuple, True),
                     max_side=osb_tilt_estimation_side_pixels,
                     deadband_deg=getattr(config.outside_text, "osb_min_tilt_deg", 3.0),
                     max_tilt_deg=45.0,
+                    ink_mask=ink_mask,
                 )
 
         try:
@@ -1068,12 +1163,15 @@ def prepare_outside_text_work(
                         verbose=verbose,
                     )
 
+            raw_bubble_mask = total_bubble_mask.copy()
             if np.any(total_bubble_mask):
                 # Dilate the bubble mask to provide a safe buffer for OSB fill
                 kernel = np.ones((11, 11), np.uint8)
                 total_bubble_mask = cv2.dilate(
                     total_bubble_mask.astype(np.uint8), kernel, iterations=1
                 ).astype(bool)
+        else:
+            raw_bubble_mask = total_bubble_mask
 
         mime_type = (
             "image/png"
@@ -1177,6 +1275,8 @@ def prepare_outside_text_work(
             cv2_ext=cv2_ext,
             config=config,
             verbose=verbose,
+            glyph_map=glyph_map,
+            bubble_mask=raw_bubble_mask if "raw_bubble_mask" in locals() else None,
         )
 
         return OutsideTextWork(
@@ -1404,6 +1504,9 @@ def _maybe_composite_glyphs(
             box_mask=box_mask,
             glyph_prob=glyph_prob,
             radius=radius,
+            box_probability=(
+                work.glyph_map.box_probability if work.glyph_map.upscale_boxes else None
+            ),
         )
         return Image.fromarray(comp_arr)
     except Exception as e:
@@ -1588,6 +1691,30 @@ def finish_outside_text_work(
                     verbose=verbose,
                 )
 
+        if inpainting_method == "api":
+            try:
+                api_provider = config.outside_text.api_provider
+                api_model = (config.outside_text.api_model or "").strip()
+                api_key = get_provider_api_key(config.translation, api_provider)
+                inpainter = make_flux_inpainter(
+                    "api",
+                    device=config.device,
+                    luminance_correction=config.outside_text.flux_luminance_correction,
+                    api_provider=api_provider,
+                    api_model=api_model,
+                    api_key=api_key,
+                    verbose=verbose,
+                )
+                log_message(
+                    f"Using {api_provider} ({api_model}) API for OSB inpainting",
+                    verbose=verbose,
+                )
+            except Exception as e:
+                log_message(
+                    f"API inpainting unavailable ({e}), falling back to OpenCV",
+                    verbose=verbose,
+                )
+
         if inpainting_method == "none":
             inpainter = None
             log_message(
@@ -1597,6 +1724,27 @@ def finish_outside_text_work(
         elif inpainting_method == "opencv" or inpainter is None:
             inpainter = None
             log_message("Using OpenCV simple fill for inpainting", verbose=verbose)
+        if (
+            inpainter is not None
+            and inpainting_method not in ("lama_manga", "opencv", "none")
+            and getattr(config.outside_text, "flux_preserve_art", True)
+            and getattr(work, "glyph_map", None) is not None
+            and mask_groups
+        ):
+            try:
+                combined_osb_mask = np.zeros((img_h, img_w), dtype=bool)
+                for _g in mask_groups:
+                    for _entry in _g if isinstance(_g, list) else [_g]:
+                        _m = _entry[0] if isinstance(_entry, tuple) else None
+                        if isinstance(_m, np.ndarray) and _m.shape == (img_h, img_w):
+                            combined_osb_mask |= _m.astype(bool)
+                if combined_osb_mask.any():
+                    work.glyph_map.prepare_composite(combined_osb_mask)
+            except Exception as e:
+                log_message(
+                    f"Warning: prepare_composite failed ({e})", verbose=verbose
+                )
+
         current_image = pil_image
         temp_files = []
         none_skipped_clip_bboxes = set()

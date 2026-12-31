@@ -19,7 +19,12 @@ from PIL import Image, ImageDraw, ImageFont
 
 from core.batch_coordinator import BatchRequestCoordinator
 from core.caching import get_cache
-from core.config import MangaTranslatorConfig, PreprocessingConfig, RenderingConfig
+from core.config import (
+    MangaTranslatorConfig,
+    PreprocessingConfig,
+    RenderingConfig,
+    get_provider_api_key,
+)
 from core.scaling import scale_font_size, scale_length, scale_scalar
 from core.validation import validate_config
 from utils.exceptions import (
@@ -248,6 +253,11 @@ def _clean_speech_bubbles_for_page(
             bubble_detector_model=config.detection.bubble_detector_model,
             request_coordinator=getattr(config, "request_coordinator", None),
             glyph_map=glyph_map,
+            api_provider=config.outside_text.api_provider,
+            api_model=(config.outside_text.api_model or "").strip(),
+            api_key=get_provider_api_key(
+                config.translation, config.outside_text.api_provider
+            ),
         )
 
         if getattr(config.rendering, "auto_rotate_text", True) and processed_bubbles_info:
@@ -2829,7 +2839,8 @@ def translate_and_render(
                                     max_font_size=max(8, min_font),
                                     line_spacing_mult=0.9,
                                     use_ligatures=False,
-                                    hyphenate_before_scaling=True,
+                                    hyphenate_before_scaling=config.rendering.hyphenate_before_scaling,
+                                    hyphenation_language=config.translation.output_language,
                                     supersampling_factor=1,
                                     padding_pixels=max(1.0, padding_pixels * 0.5),
                                 )
