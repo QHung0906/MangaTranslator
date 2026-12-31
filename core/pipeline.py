@@ -58,6 +58,8 @@ from .image.tilt_detection import compute_effective_tilt_angle, detect_crop_tilt
 from .ml.model_manager import get_model_manager
 from .outside_text_processor import (
     finish_outside_text_work,
+    paint_pending_osb_fill,
+    paint_pending_osb_fills,
     prepare_outside_text_work,
     process_outside_text,
 )
@@ -69,6 +71,75 @@ from .text.font_manager import find_font_variants, get_cap_height_ratio
 from .text.placeholders import generate_test_placeholders
 from .text.text_processing import supports_long_word_breaking
 from .text.text_renderer import render_text_skia
+
+
+def _select_and_paint_osb_fill(
+    pil_image: Image.Image,
+    bubble: dict[str, Any],
+    text: str,
+    bbox: Tuple[int, int, int, int],
+    font_dir: str,
+    cleaned_mask: Optional[np.ndarray],
+    bubble_color_bgr: Optional[Tuple[int, int, int]],
+    render_config: RenderingConfig,
+    verbose: bool,
+    bubble_id: str,
+    rotation_deg: float,
+    vertical_stack: bool,
+    text_color_rgb: Optional[Tuple[int, int, int]],
+    text_bg_rgb: Optional[Tuple[int, int, int]],
+    osb_padding_pixels: float,
+) -> tuple[Image.Image, list[tuple[float, bool]]]:
+    """Probe OSB layout angles, paint pending solid fill at the fitting angle, and return attempts."""
+    candidates: list[tuple[float, bool]] = [(rotation_deg, vertical_stack)]
+    if abs(rotation_deg) > 0.01:
+        candidates.append((rotation_deg, True))
+        candidates.append((0.0, False))
+    candidates.append((0.0, True))
+    seen: set[tuple[float, bool]] = set()
+    attempts: list[tuple[float, bool]] = []
+    for cand in candidates:
+        if cand not in seen:
+            seen.add(cand)
+            attempts.append(cand)
+
+    fitting: list[tuple[float, bool]] = []
+    for k, (attempt_rot, attempt_vert) in enumerate(attempts):
+        try:
+            render_text_skia(
+                pil_image=pil_image,
+                text=text,
+                bbox=bbox,
+                font_dir=font_dir,
+                cleaned_mask=cleaned_mask,
+                bubble_color_bgr=bubble_color_bgr,
+                config=render_config,
+                verbose=verbose,
+                bubble_id=bubble_id,
+                rotation_deg=attempt_rot,
+                vertical_stack=attempt_vert,
+                text_color_rgb=text_color_rgb,
+                raise_on_safe_error=False,
+                text_background_color=text_bg_rgb,
+                fallback_padding_pixels=osb_padding_pixels,
+                is_transparent=True,
+                layout_only=True,
+            )
+            fitting = attempts[k:]
+            break
+        except Exception as e:
+            log_message(
+                f"OSB layout failed at {attempt_rot:.1f} deg "
+                f"(vertical_stack={attempt_vert}): {e}",
+                verbose=verbose,
+            )
+
+    if fitting:
+        pil_image = paint_pending_osb_fill(pil_image, bubble, fitting[0][0])
+    else:
+        # Emergency fallback draws upright at 0.0 deg.
+        pil_image = paint_pending_osb_fill(pil_image, bubble, 0.0)
+    return pil_image, fitting
 
 
 def resolve_contrasting_text_color(
@@ -1352,6 +1423,10 @@ def translate_and_render(
         # Check for Cleaning Only Mode
         if config.cleaning_only:
             log_message("Cleaning only mode - skipping translation", always_print=True)
+            pil_cleaned_image = paint_pending_osb_fills(
+                pil_cleaned_image, outside_text_data
+            )
+            final_image_to_save = pil_cleaned_image
         else:
             main_min_font = scale_font_size(
                 config.rendering.min_font_size, processing_scale, minimum=4, maximum=256
@@ -2186,6 +2261,7 @@ def translate_and_render(
                                     f"for {bbox}",
                                     verbose=verbose,
                                 )
+                                bubble.pop("pending_fill", None)
                                 rendered_image = pil_cleaned_image.copy()
                                 original_patch = bubble["original_crop_pil"]
                                 rendered_image.paste(original_patch, (bbox[0], bbox[1]))
@@ -2432,147 +2508,93 @@ def translate_and_render(
                         )
                         success = False
                         if is_outside_text:
-                            try:
-                                rendered_image = render_text_skia(
-                                    pil_image=pil_cleaned_image,
-                                    text=text,
-                                    bbox=bbox,
-                                    font_dir=font_dir,
-                                    cleaned_mask=cleaned_mask,
-                                    bubble_color_bgr=bubble_color_bgr,
-                                    config=render_config,
-                                    verbose=verbose,
-                                    bubble_id=str(i + 1),
-                                    rotation_deg=rotation_deg,
-                                    vertical_stack=vertical_stack,
-                                    text_color_rgb=text_color_rgb,
-                                    raise_on_safe_error=False,
-                                    text_background_color=text_bg_rgb,
-                                    fallback_padding_pixels=osb_padding_pixels,
-                                    is_transparent=True,
-                                )
-                                success = True
-                            except Exception as e:
-                                log_message(
-                                    f"Text rendering failed: {e}", verbose=verbose
-                                )
-                                rendered_image = pil_cleaned_image
-                                success = False
+                            pil_cleaned_image, osb_attempts = _select_and_paint_osb_fill(
+                                pil_image=pil_cleaned_image,
+                                bubble=bubble,
+                                text=text,
+                                bbox=bbox,
+                                font_dir=font_dir,
+                                cleaned_mask=cleaned_mask,
+                                bubble_color_bgr=bubble_color_bgr,
+                                render_config=render_config,
+                                verbose=verbose,
+                                bubble_id=str(i + 1),
+                                rotation_deg=rotation_deg,
+                                vertical_stack=vertical_stack,
+                                text_color_rgb=text_color_rgb,
+                                text_bg_rgb=text_bg_rgb,
+                                osb_padding_pixels=osb_padding_pixels,
+                            )
+                            rendered_image = pil_cleaned_image
+                            for attempt_rot, attempt_vert in osb_attempts:
+                                try:
+                                    rendered_image = render_text_skia(
+                                        pil_image=pil_cleaned_image,
+                                        text=text,
+                                        bbox=bbox,
+                                        font_dir=font_dir,
+                                        cleaned_mask=cleaned_mask,
+                                        bubble_color_bgr=bubble_color_bgr,
+                                        config=render_config,
+                                        verbose=verbose,
+                                        bubble_id=str(i + 1),
+                                        rotation_deg=attempt_rot,
+                                        vertical_stack=attempt_vert,
+                                        text_color_rgb=text_color_rgb,
+                                        raise_on_safe_error=False,
+                                        text_background_color=text_bg_rgb,
+                                        fallback_padding_pixels=osb_padding_pixels,
+                                        is_transparent=True,
+                                    )
+                                    success = True
+                                    break
+                                except Exception as e:
+                                    log_message(
+                                        f"OSB render failed at {attempt_rot:.1f} deg "
+                                        f"(vertical_stack={attempt_vert}): {e}",
+                                        verbose=verbose,
+                                    )
+                                    rendered_image = pil_cleaned_image
+                                    success = False
 
-                                # Absolute last-chance fallback: force vertical stacking before giving up
-                                if not vertical_stack:
-                                    # Fallback uses neutral rotation since we no longer track orientation
-                                    forced_stack_rotation = 0.0
-                                    try:
-                                        log_message(
-                                            "OSB render failed, retrying with vertical-stack fallback",
-                                            verbose=verbose,
-                                        )
-                                        rendered_image = render_text_skia(
-                                            pil_image=pil_cleaned_image,
-                                            text=text,
-                                            bbox=bbox,
-                                            font_dir=font_dir,
-                                            cleaned_mask=cleaned_mask,
-                                            bubble_color_bgr=bubble_color_bgr,
-                                            config=render_config,
-                                            verbose=verbose,
-                                            bubble_id=str(i + 1),
-                                            rotation_deg=forced_stack_rotation,
-                                            vertical_stack=True,
-                                            text_color_rgb=text_color_rgb,
-                                            raise_on_safe_error=False,
-                                            text_background_color=text_bg_rgb,
-                                            fallback_padding_pixels=osb_padding_pixels,
-                                            is_transparent=True,
-                                        )
-                                        log_message(
-                                            "Vertical-stack fallback succeeded",
-                                            verbose=verbose,
-                                        )
-                                        success = True
-                                    except Exception as e2:
-                                        log_message(
-                                            f"Vertical-stack fallback failed: {e2}",
-                                            verbose=verbose,
-                                        )
-                                        # Emergency render fallback: keep clean inpainting and draw translation
-                                        try:
-                                            emergency_config = RenderingConfig(
-                                                min_font_size=6,
-                                                max_font_size=max(8, min_font),
-                                                line_spacing_mult=0.9,
-                                                use_ligatures=False,
-                                                hyphenate_before_scaling=True,
-                                                supersampling_factor=1,
-                                            )
-                                            rendered_image = render_text_skia(
-                                                pil_image=pil_cleaned_image,
-                                                text=text,
-                                                bbox=bbox,
-                                                font_dir=font_dir,
-                                                cleaned_mask=cleaned_mask,
-                                                bubble_color_bgr=bubble_color_bgr,
-                                                config=emergency_config,
-                                                verbose=verbose,
-                                                bubble_id=str(i + 1),
-                                                rotation_deg=0.0,
-                                                vertical_stack=False,
-                                                text_color_rgb=text_color_rgb,
-                                                raise_on_safe_error=False,
-                                                text_background_color=text_bg_rgb,
-                                                fallback_padding_pixels=0.0,
-                                            )
-                                            success = True
-                                        except Exception as e3:
-                                            log_message(
-                                                f"Emergency render fallback failed: {e3}; drawing text with PIL",
-                                                verbose=verbose,
-                                            )
-                                            rendered_image = pil_cleaned_image.copy()
-                                            draw = ImageDraw.Draw(rendered_image)
-                                            draw_col = text_color_rgb if text_color_rgb else ((0, 0, 0) if is_dark_text else (255, 255, 255))
-                                            draw.text((bbox[0], bbox[1]), text, fill=draw_col)
-                                            success = True
-                                else:
-                                    # Emergency render fallback when vertical_stack was already tried
-                                    try:
-                                        emergency_config = RenderingConfig(
-                                            min_font_size=6,
-                                            max_font_size=max(8, min_font),
-                                            line_spacing_mult=0.9,
-                                            use_ligatures=False,
-                                            hyphenate_before_scaling=True,
-                                            supersampling_factor=1,
-                                        )
-                                        rendered_image = render_text_skia(
-                                            pil_image=pil_cleaned_image,
-                                            text=text,
-                                            bbox=bbox,
-                                            font_dir=font_dir,
-                                            cleaned_mask=cleaned_mask,
-                                            bubble_color_bgr=bubble_color_bgr,
-                                            config=emergency_config,
-                                            verbose=verbose,
-                                            bubble_id=str(i + 1),
-                                            rotation_deg=0.0,
-                                            vertical_stack=False,
-                                            text_color_rgb=text_color_rgb,
-                                            raise_on_safe_error=False,
-                                            text_background_color=text_bg_rgb,
-                                            fallback_padding_pixels=0.0,
-                                        )
-                                        success = True
-                                    except Exception as e3:
-                                        log_message(
-                                            f"Emergency render fallback failed: {e3}; drawing text with PIL",
-                                            verbose=verbose,
-                                        )
-                                        rendered_image = pil_cleaned_image.copy()
-                                        draw = ImageDraw.Draw(rendered_image)
-                                        draw_col = text_color_rgb if text_color_rgb else ((0, 0, 0) if is_dark_text else (255, 255, 255))
-                                        draw.text((bbox[0], bbox[1]), text, fill=draw_col)
-                                        success = True
+                            if not success:
+                                try:
+                                    emergency_config = RenderingConfig(
+                                        min_font_size=6,
+                                        max_font_size=max(8, min_font),
+                                        line_spacing_mult=0.9,
+                                        use_ligatures=False,
+                                        hyphenate_before_scaling=True,
+                                        supersampling_factor=1,
+                                    )
+                                    rendered_image = render_text_skia(
+                                        pil_image=pil_cleaned_image,
+                                        text=text,
+                                        bbox=bbox,
+                                        font_dir=font_dir,
+                                        cleaned_mask=cleaned_mask,
+                                        bubble_color_bgr=bubble_color_bgr,
+                                        config=emergency_config,
+                                        verbose=verbose,
+                                        bubble_id=str(i + 1),
+                                        rotation_deg=0.0,
+                                        vertical_stack=False,
+                                        text_color_rgb=text_color_rgb,
+                                        raise_on_safe_error=False,
+                                        text_background_color=text_bg_rgb,
+                                        fallback_padding_pixels=0.0,
+                                    )
+                                    success = True
+                                except Exception as e3:
+                                    log_message(
+                                        f"Emergency render fallback failed: {e3}; drawing text with PIL",
+                                        verbose=verbose,
+                                    )
+                                    rendered_image = pil_cleaned_image.copy()
+                                    draw = ImageDraw.Draw(rendered_image)
+                                    draw_col = text_color_rgb if text_color_rgb else ((0, 0, 0) if is_dark_text else (255, 255, 255))
+                                    draw.text((bbox[0], bbox[1]), text, fill=draw_col)
+                                    success = True
                         else:
                             try:
                                 rendered_image = render_text_skia(
@@ -2910,6 +2932,13 @@ def translate_and_render(
                         f"({len(sorted_bubble_data)}/{len(translated_texts)})",
                         always_print=True,
                     )
+                pil_cleaned_image = paint_pending_osb_fills(
+                    pil_cleaned_image, outside_text_data
+                )
+                pil_cleaned_image = paint_pending_osb_fills(
+                    pil_cleaned_image, sorted_bubble_data
+                )
+                final_image_to_save = pil_cleaned_image
 
     # Final Image Upscaling (optional)
     if config.output.upscale_final_image:

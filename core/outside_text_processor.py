@@ -6,6 +6,7 @@ import os
 import random
 import re
 import tempfile
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -40,7 +41,11 @@ from core.image.inpainting import (
     FluxKontextInpainter,
     make_flux_inpainter,
 )
-from core.image.ocr_detection import OutsideTextDetector, extract_text_with_manga_ocr
+from core.image.ocr_detection import (
+    HayaiOcrScore,
+    OutsideTextDetector,
+    score_crops_with_hayai_ocr,
+)
 from core.image.tilt_detection import (
     compute_effective_tilt_angle,
     detect_crop_tilt_angle,
@@ -62,6 +67,112 @@ OSB_GLYPH_HUE_MIN_SHARE = 0.6
 OSB_GLYPH_HUE_WINDOW_HALF_WIDTH = 6
 OSB_RECOVERY_CONFIDENCE = 0.2
 OSB_RECOVERY_REFERENCE_CONFIDENCE = 0.5
+# Hayai OCR false-positive filtering thresholds tuned across manga/manhwa/comic pages.
+OSB_FP_SCORE_THRESHOLD = 0.0032
+OSB_FP_MIN_ENTROPY = 3.0
+OSB_PAGE_NUMBER_MARGIN_RATIO = 0.10
+OSB_PAGE_NUMBER_MAX_AREA_RATIO = 0.05
+
+
+def _is_page_number(text: str) -> bool:
+    """Match digits, 'Page 20', 'p. 20', '- 20 -', etc."""
+    text = unicodedata.normalize("NFKC", text)
+    return bool(
+        re.match(
+            r"^[\s\-\u2014\u2013\u30fc]*(?:page\.?|p\.?)?\s*\d+\s*[\-\u2014\u2013\u30fc]*$",
+            text,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _has_readable_osb_text(text: str) -> bool:
+    """True if OCR text has a letter/number or standalone !/? reaction punctuation."""
+    normalized = unicodedata.normalize("NFKC", text)
+    for ch in normalized:
+        if unicodedata.category(ch)[0] in ("L", "N") or ch in ("!", "?"):
+            return True
+    return False
+
+
+def _is_false_positive_ocr_result(
+    score: Optional[HayaiOcrScore], bbox, img_w: int, img_h: int
+) -> Optional[str]:
+    """Return a drop reason if Hayai OCR marks a detection as a false positive, else None."""
+    if score is None:
+        return None
+    if not _has_readable_osb_text(score.text):
+        return "no readable text"
+
+    x1, y1, x2, y2 = (int(c) for c in bbox)
+    cy = (y1 + y2) / 2.0
+    is_in_margin = (cy < img_h * OSB_PAGE_NUMBER_MARGIN_RATIO) or (
+        cy > img_h * (1.0 - OSB_PAGE_NUMBER_MARGIN_RATIO)
+    )
+    area = max(0, x2 - x1) * max(0, y2 - y1)
+    is_small = area < (img_w * img_h * OSB_PAGE_NUMBER_MAX_AREA_RATIO)
+    if is_in_margin and is_small and _is_page_number(score.text):
+        return "page number"
+
+    fp_score = score.step0_eos_prob * score.mean_entropy
+    if fp_score >= OSB_FP_SCORE_THRESHOLD and score.mean_entropy >= OSB_FP_MIN_ENTROPY:
+        return f"uncertain OCR (score={fp_score:.4f}, entropy={score.mean_entropy:.2f})"
+    return None
+
+
+def _drop_false_positive_osb_regions(
+    pil_image: Image.Image,
+    outside_text_results: list,
+    img_w: int,
+    img_h: int,
+    verbose: bool,
+) -> list:
+    """Drop OSB detections that Hayai OCR scores as art, non-text symbols, or page numbers."""
+    crops = []
+    crop_indices = []
+    kept_results = []
+
+    for i, res in enumerate(outside_text_results):
+        x1, y1, x2, y2 = (int(c) for c in res[0])
+        x1 = max(0, min(img_w, x1))
+        y1 = max(0, min(img_h, y1))
+        x2 = max(0, min(img_w, x2))
+        y2 = max(0, min(img_h, y2))
+        if x2 <= x1 or y2 <= y1:
+            continue
+        crops.append(pil_image.crop((x1, y1, x2, y2)))
+        crop_indices.append(i)
+
+    if not crops:
+        return []
+
+    log_message(
+        f"Checking {len(crops)} OSB region(s) for false positives with Hayai OCR...",
+        verbose=verbose,
+    )
+    scores = score_crops_with_hayai_ocr(crops, verbose=verbose)
+
+    dropped = 0
+    for idx, score in zip(crop_indices, scores):
+        res = outside_text_results[idx]
+        reason = _is_false_positive_ocr_result(score, res[0], img_w, img_h)
+        if reason is None:
+            kept_results.append(res)
+        else:
+            dropped += 1
+            text_preview = score.text if score is not None else ""
+            log_message(
+                f"Filtered out OSB false positive ({reason}): '{text_preview}'",
+                verbose=verbose,
+            )
+
+    if dropped:
+        log_message(
+            f"Filtered out {dropped} OSB false positive(s); "
+            f"{len(kept_results)} remaining",
+            verbose=verbose,
+        )
+    return kept_results
 
 
 def _extract_ink_glyph_mask(
@@ -103,6 +214,123 @@ def _extract_ink_glyph_mask(
             return ink_mask
 
     return region_mask
+
+
+def _fill_mask(
+    image: Image.Image,
+    mask: np.ndarray,
+    color: Tuple[int, int, int],
+) -> Image.Image:
+    if mask is None or not np.any(mask):
+        return image
+    rgb = image.convert("RGB") if image.mode != "RGB" else image
+    arr = np.asarray(rgb).copy()
+    arr[np.asarray(mask, dtype=bool)] = color
+    return Image.fromarray(arr, mode="RGB")
+
+
+def _effective_osb_tilt(item: dict[str, Any], config: MangaTranslatorConfig) -> float:
+    return compute_effective_tilt_angle(
+        tilt_deg=float(item.get("tilt_deg", 0.0) or 0.0),
+        tilt_conf=float(item.get("tilt_conf", 0.0) or 0.0),
+        follow_tilt=getattr(config.outside_text, "osb_follow_tilt", False),
+        confidence_threshold=getattr(
+            config.outside_text, "osb_tilt_confidence_threshold", 0.5
+        ),
+        min_tilt_deg=getattr(config.outside_text, "osb_min_tilt_deg", 3.0),
+        max_tilt_deg=getattr(config.outside_text, "osb_max_tilt_deg", 20.0),
+    )
+
+
+def _osb_fill_box_mask(
+    img_w: int, img_h: int, box: tuple[int, int, int, int], rot_deg: float
+) -> np.ndarray:
+    """Boolean mask of `box`, or of a shrunken copy turned by `rot_deg` when tilted.
+
+    The turned copy is clipped to `box` so corners cannot paint over panel borders.
+    """
+    bx0, by0, bx1, by1 = box
+    mask = np.zeros((img_h, img_w), dtype=bool)
+    if abs(rot_deg) <= 0.01:
+        mask[by0:by1, bx0:bx1] = True
+        return mask
+    bcx = (bx0 + bx1) / 2.0
+    bcy = (by0 + by1) / 2.0
+    shrink = max(0.70, math.cos(math.radians(rot_deg)))
+    hw = (bx1 - bx0) * shrink / 2.0
+    hh = (by1 - by0) * shrink / 2.0
+    rad = math.radians(rot_deg)
+    cos_t = math.cos(rad)
+    sin_t = math.sin(rad)
+    corners = np.array(
+        [
+            [bcx - hw * cos_t + hh * sin_t, bcy - hw * sin_t - hh * cos_t],
+            [bcx + hw * cos_t + hh * sin_t, bcy + hw * sin_t - hh * cos_t],
+            [bcx + hw * cos_t - hh * sin_t, bcy + hw * sin_t + hh * cos_t],
+            [bcx - hw * cos_t - hh * sin_t, bcy - hw * sin_t + hh * cos_t],
+        ],
+        dtype=np.int32,
+    )
+    mask_uint8 = np.zeros((img_h, img_w), dtype=np.uint8)
+    cv2.fillPoly(mask_uint8, [corners], 255)
+    mask[by0:by1, bx0:bx1] = mask_uint8[by0:by1, bx0:bx1] > 0
+    return mask
+
+
+@dataclass(frozen=True)
+class _PendingOsbFill:
+    """A solid fill for one OSB text box, painted once its render angle is known."""
+
+    color: tuple[int, int, int]
+    box: tuple[int, int, int, int]
+    tilt_deg: float
+    bubble_mask: Optional[np.ndarray]
+
+
+def _osb_fill_boxes(
+    mask_indices: list[int], outside_text_results: list, img_w: int, img_h: int
+) -> list[tuple[int, tuple[int, int, int, int]]]:
+    boxes = []
+    for idx in mask_indices:
+        if idx >= len(outside_text_results):
+            continue
+        coords = outside_text_results[idx][0]
+        if (
+            isinstance(coords, (list, tuple))
+            and len(coords) == 1
+            and isinstance(coords[0], (list, tuple))
+        ):
+            coords = coords[0]
+        bx0 = max(0, int(coords[0]))
+        by0 = max(0, int(coords[1]))
+        bx1 = min(img_w, int(coords[2]))
+        by1 = min(img_h, int(coords[3]))
+        if bx1 > bx0 and by1 > by0:
+            boxes.append((idx, (bx0, by0, bx1, by1)))
+    return boxes
+
+
+def paint_pending_osb_fill(
+    image: Image.Image, item: dict[str, Any], rotation_deg: Optional[float] = None
+) -> Image.Image:
+    """Paint and clear `item`'s pending solid fill, turned by `rotation_deg`."""
+    fill = item.pop("pending_fill", None)
+    if fill is None:
+        return image
+    rot = fill.tilt_deg if rotation_deg is None else rotation_deg
+    mask = _osb_fill_box_mask(image.width, image.height, fill.box, rot)
+    if fill.bubble_mask is not None:
+        mask &= ~fill.bubble_mask
+    return _fill_mask(image, mask, fill.color)
+
+
+def paint_pending_osb_fills(
+    image: Image.Image, items: list[dict[str, Any]]
+) -> Image.Image:
+    """Paint every pending solid fill in `items` at its detected tilt."""
+    for item in items:
+        image = paint_pending_osb_fill(image, item)
+    return image
 
 
 def split_and_fill_koharu_osb(
@@ -925,69 +1153,17 @@ def prepare_outside_text_work(
                 )
                 return None
 
-        # Filter out probable page numbers
-        # Only run OCR on "suspicious" detections (small & in margin)
+        # Filter out OSB false positives (non-text, page numbers, uncertain Hayai OCR)
         if config.outside_text.enable_page_number_filtering and outside_text_results:
-            suspicious_crops = []
-            suspicious_indices = []
-            safe_results = []
-
-            margin_threshold = max(
-                0.0, min(0.3, config.outside_text.page_filter_margin_threshold)
+            outside_text_results = _drop_false_positive_osb_regions(
+                pil_image, outside_text_results, img_w, img_h, verbose
             )
-            min_area_threshold = max(
-                0.0, min(0.2, config.outside_text.page_filter_min_area_ratio)
-            )
-
-            for i, res in enumerate(outside_text_results):
-                bbox, _ = res
-                x1, y1, x2, y2 = [int(c) for c in bbox]
-                cy = (y1 + y2) / 2
-
-                is_in_margin = (cy < img_h * margin_threshold) or (
-                    cy > img_h * (1 - margin_threshold)
-                )
-
-                area = (x2 - x1) * (y2 - y1)
-                is_small = area < (img_w * img_h * min_area_threshold)
-
-                if is_in_margin and is_small:
-                    suspicious_crops.append(pil_image.crop((x1, y1, x2, y2)))
-                    suspicious_indices.append(i)
-                else:
-                    safe_results.append(res)
-
-            if suspicious_crops:
+            if not outside_text_results:
                 log_message(
-                    f"Verifying {len(suspicious_crops)} suspicious OSB regions with OCR...",
+                    "No outside text regions remaining after false-positive filter",
                     verbose=verbose,
                 )
-                suspicious_texts = extract_text_with_manga_ocr(
-                    suspicious_crops, verbose=verbose
-                )
-
-                kept_suspicious_count = 0
-                for i, text in enumerate(suspicious_texts):
-                    # Regex for page numbers: digits, "Page 20", "p. 20", etc.
-                    is_page_number = bool(
-                        re.match(
-                            r"^\s*(?:page\.?|p\.?)?\s*\d+\s*$", text, re.IGNORECASE
-                        )
-                    )
-
-                    if not is_page_number:
-                        safe_results.append(outside_text_results[suspicious_indices[i]])
-                        kept_suspicious_count += 1
-                    else:
-                        log_message(
-                            f"Filtered out page number: '{text}'", verbose=verbose
-                        )
-
-                outside_text_results = safe_results
-                log_message(
-                    f"Remaining OSB regions after filtering: {len(outside_text_results)}",
-                    verbose=verbose,
-                )
+                return None
 
         raw_outside_text_results = outside_text_results.copy()
 
@@ -2380,7 +2556,7 @@ def finish_outside_text_work(
                             if getattr(work, "glyph_map", None) is not None
                             else None
                         )
-                        current_image, unreached_mask = split_and_fill_koharu_osb(
+                        filled_image, unreached_mask = split_and_fill_koharu_osb(
                             image=current_image,
                             fill_color=fill_color,
                             combined_mask=combined_mask,
@@ -2388,8 +2564,26 @@ def finish_outside_text_work(
                             glyph_prob=glyph_prob,
                         )
                         if not np.any(unreached_mask):
+                            mask_indices = group.get("mask_indices", [])
+                            fill_boxes = _osb_fill_boxes(
+                                mask_indices, outside_text_results, img_w, img_h
+                            )
+                            if fill_boxes and all(
+                                idx < len(outside_text_data) for idx, _ in fill_boxes
+                            ):
+                                for idx, box in fill_boxes:
+                                    item = outside_text_data[idx]
+                                    item["pending_fill"] = _PendingOsbFill(
+                                        fill_color,
+                                        box,
+                                        _effective_osb_tilt(item, config),
+                                        total_bubble_mask,
+                                    )
+                            else:
+                                current_image = filled_image
                             cv2_inpaints += 1
                             continue
+                        current_image = filled_image
                         # Piece touched art/bubble border: hand off remaining strokes to AI inpainter
                         # when available, or finish cleanly with Telea in OpenCV/none fallback
                         if inpainter is not None and inpainting_method not in ("opencv", "none"):

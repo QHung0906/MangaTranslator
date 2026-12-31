@@ -144,7 +144,7 @@ class TranslationConfig:
     terminology_memory_path: Optional[str] = None
     osb_min_side_pixels: int = 128
     special_instructions: Optional[str] = None
-    ocr_method: str = "LLM"  # "LLM", "manga-ocr", or "paddleocr-vl-1.6"
+    ocr_method: str = "LLM"  # "LLM", "manga-ocr", "paddleocr-vl-1.6", "hayai-ocr-v2.5-nova", or "baberu-ocr"
     ocr_fallback_threshold: float = 0.30  # Fallback to manga-ocr when failed bubbles ratio exceeds this
     ocr_correction: bool = True  # Contextual OCR error correction in two-step translation
     request_coordinator: Optional[Any] = None

@@ -90,7 +90,7 @@ class UITranslationLLMSettings:
     context_image_max_side_pixels: int = 1024
     osb_min_side_pixels: int = 128
     special_instructions: Optional[str] = None
-    ocr_method: str = "LLM"  # "LLM", "manga-ocr", or "paddleocr-vl-1.6"
+    ocr_method: str = "LLM"  # "LLM", "manga-ocr", "paddleocr-vl-1.6", "hayai-ocr-v2.5-nova", or "baberu-ocr"
     enable_do_like_osb: bool = False
 
 

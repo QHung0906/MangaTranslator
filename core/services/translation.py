@@ -12,9 +12,22 @@ from core.caching import get_cache
 from core.config import TranslationConfig, calculate_reasoning_budget
 from core.image.image_utils import cv2_to_pil, pil_to_cv2, process_bubble_image_cached
 from core.image.ocr_detection import (
+    extract_text_with_baberu_ocr,
+    extract_text_with_hayai_ocr,
     extract_text_with_manga_ocr,
     extract_text_with_paddle_ocr_vl,
 )
+
+LOCAL_OCR_METHODS = (
+    "manga-ocr",
+    "paddleocr-vl-1.6",
+    "hayai-ocr-v2.5-nova",
+    "baberu-ocr",
+)
+
+
+def _join_ocr_lines(text: str) -> str:
+    return " ".join(line.strip() for line in text.splitlines() if line.strip())
 from core.terminology import (
     NEW_TERMS_MARKER,
     format_glossary_section,
@@ -2114,6 +2127,118 @@ def _perform_paddle_ocr_vl(
     return extracted_texts
 
 
+def _perform_hayai_ocr(
+    images_b64: List[str],
+    bubble_metadata: List[Dict[str, Any]],
+    debug: bool = False,
+) -> List[str]:
+    """Perform OCR using Hayai OCR v2.5 Nova model."""
+    total_elements = len(images_b64)
+    log_message("Using Hayai OCR v2.5 Nova for text extraction", verbose=debug)
+
+    cache = get_cache()
+    cache_key = cache.get_manga_ocr_cache_key(
+        images_b64, total_elements, prefix="hayai25_"
+    )
+    cached_ocr = cache.get_manga_ocr_result(cache_key)
+    if cached_ocr is not None:
+        if len(cached_ocr) == total_elements:
+            log_message("Using cached Hayai OCR v2.5 Nova results", verbose=debug)
+            return cached_ocr
+        log_message(
+            "Discarding Hayai OCR v2.5 Nova cache due to length mismatch", verbose=debug
+        )
+
+    pil_images = _prepare_images_for_ocr(images_b64, verbose=debug)
+    extracted_texts = extract_text_with_hayai_ocr(pil_images, verbose=debug)
+
+    extracted_texts = [
+        _join_ocr_lines(text) if text and text != "[OCR FAILED]" else (text if text else "[OCR FAILED]")
+        for text in extracted_texts
+    ]
+
+    _format_ocr_results(extracted_texts, bubble_metadata, verbose=debug)
+
+    if len(extracted_texts) != total_elements:
+        log_message(
+            f"Warning: extracted_texts length ({len(extracted_texts)}) "
+            f"doesn't match total_elements ({total_elements})",
+            always_print=True,
+        )
+        while len(extracted_texts) < total_elements:
+            extracted_texts.append("[OCR FAILED]")
+        extracted_texts = extracted_texts[:total_elements]
+
+    if not extracted_texts:
+        log_message("Hayai OCR v2.5 Nova returned empty results", verbose=debug)
+        failure_results = ["[OCR FAILED]"] * total_elements
+        cache.set_manga_ocr_result(cache_key, failure_results, debug)
+        return failure_results
+
+    if _check_ocr_failure(extracted_texts):
+        log_message("Hayai OCR v2.5 Nova returned only failures", verbose=debug)
+        cache.set_manga_ocr_result(cache_key, extracted_texts, debug)
+        return extracted_texts
+
+    cache.set_manga_ocr_result(cache_key, extracted_texts, debug)
+    return extracted_texts
+
+
+def _perform_baberu_ocr(
+    images_b64: List[str],
+    bubble_metadata: List[Dict[str, Any]],
+    debug: bool = False,
+) -> List[str]:
+    """Perform OCR using Baberu OCR model."""
+    total_elements = len(images_b64)
+    log_message("Using Baberu OCR for text extraction", verbose=debug)
+
+    cache = get_cache()
+    cache_key = cache.get_manga_ocr_cache_key(
+        images_b64, total_elements, prefix="baberu_"
+    )
+    cached_ocr = cache.get_manga_ocr_result(cache_key)
+    if cached_ocr is not None:
+        if len(cached_ocr) == total_elements:
+            log_message("Using cached Baberu OCR results", verbose=debug)
+            return cached_ocr
+        log_message("Discarding Baberu OCR cache due to length mismatch", verbose=debug)
+
+    pil_images = _prepare_images_for_ocr(images_b64, verbose=debug)
+    extracted_texts = extract_text_with_baberu_ocr(pil_images, verbose=debug)
+
+    extracted_texts = [
+        _join_ocr_lines(text) if text and text != "[OCR FAILED]" else (text if text else "[OCR FAILED]")
+        for text in extracted_texts
+    ]
+
+    _format_ocr_results(extracted_texts, bubble_metadata, verbose=debug)
+
+    if len(extracted_texts) != total_elements:
+        log_message(
+            f"Warning: extracted_texts length ({len(extracted_texts)}) "
+            f"doesn't match total_elements ({total_elements})",
+            always_print=True,
+        )
+        while len(extracted_texts) < total_elements:
+            extracted_texts.append("[OCR FAILED]")
+        extracted_texts = extracted_texts[:total_elements]
+
+    if not extracted_texts:
+        log_message("Baberu OCR returned empty results", verbose=debug)
+        failure_results = ["[OCR FAILED]"] * total_elements
+        cache.set_manga_ocr_result(cache_key, failure_results, debug)
+        return failure_results
+
+    if _check_ocr_failure(extracted_texts):
+        log_message("Baberu OCR returned only failures", verbose=debug)
+        cache.set_manga_ocr_result(cache_key, extracted_texts, debug)
+        return extracted_texts
+
+    cache.set_manga_ocr_result(cache_key, extracted_texts, debug)
+    return extracted_texts
+
+
 def _perform_llm_ocr(
     config: TranslationConfig,
     images_b64: List[str],
@@ -2226,6 +2351,18 @@ Apply your OCR transcription rules to each image provided.{special_instructions_
             bubble_metadata,
             debug,
         )
+    elif config.ocr_method == "hayai-ocr-v2.5-nova":
+        extracted_texts = _perform_hayai_ocr(
+            images_b64,
+            bubble_metadata,
+            debug,
+        )
+    elif config.ocr_method == "baberu-ocr":
+        extracted_texts = _perform_baberu_ocr(
+            images_b64,
+            bubble_metadata,
+            debug,
+        )
     elif config.ocr_method == "paddleocr-vl-1.6":
         extracted_texts = _perform_paddle_ocr_vl(
             images_b64,
@@ -2282,7 +2419,7 @@ Apply your OCR transcription rules to each image provided.{special_instructions_
     full_page_context = (
         "A full-page image is also provided for visual and narrative context."
         if (
-            config.ocr_method not in ("manga-ocr", "paddleocr-vl-1.6")
+            config.ocr_method not in LOCAL_OCR_METHODS
             and config.send_full_page_context
             and full_image_b64
         )
@@ -2312,7 +2449,7 @@ Translate all {total_elements} items in `<input_data>` into {output_language}. U
 
     translation_parts = []
     if (
-        config.ocr_method not in ("manga-ocr", "paddleocr-vl-1.6")
+        config.ocr_method not in LOCAL_OCR_METHODS
         and config.send_full_page_context
         and full_image_b64
     ):

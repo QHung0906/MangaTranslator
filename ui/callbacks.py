@@ -2791,34 +2791,39 @@ def handle_ocr_method_change(
             updates.append(model_update)
         else:
             updates.append(gr.update())
-    elif ocr_method == "paddleocr-vl-1.6":
-        # Restrict to PaddleOCR-VL-1.6 supported languages; keep current if supported
-        paddle_langs = layout.PADDLE_OCR_VL_LANGUAGES
-        if input_language in paddle_langs:
+    elif ocr_method in ("paddleocr-vl-1.6", "hayai-ocr-v2.5-nova", "baberu-ocr"):
+        supported_langs = (
+            layout.PADDLE_OCR_VL_LANGUAGES
+            if ocr_method == "paddleocr-vl-1.6"
+            else layout.SOURCE_LANGUAGES
+        )
+        if input_language in supported_langs:
             saved_language = original_language_state
             selected_lang = input_language
         else:
             saved_language = input_language
             selected_lang = (
-                "Japanese" if "Japanese" in paddle_langs else paddle_langs[0]
+                "Japanese" if "Japanese" in supported_langs else supported_langs[0]
             )
 
         updates.append(
-            gr.update(value=selected_lang, choices=paddle_langs, interactive=True)
+            gr.update(value=selected_lang, choices=supported_langs, interactive=True)
         )
         updates.append(saved_language)
 
-        if batch_input_language in paddle_langs:
+        if batch_input_language in supported_langs:
             batch_saved_language = batch_original_language_state
             batch_selected_lang = batch_input_language
         else:
             batch_saved_language = batch_input_language
             batch_selected_lang = (
-                "Japanese" if "Japanese" in paddle_langs else paddle_langs[0]
+                "Japanese" if "Japanese" in supported_langs else supported_langs[0]
             )
 
         updates.append(
-            gr.update(value=batch_selected_lang, choices=paddle_langs, interactive=True)
+            gr.update(
+                value=batch_selected_lang, choices=supported_langs, interactive=True
+            )
         )
         updates.append(batch_saved_language)
 
@@ -3082,7 +3087,12 @@ def handle_translation_mode_change(translation_mode: str, current_ocr_method: st
     import gradio as gr
 
     if translation_mode == "one-step":
-        if current_ocr_method in ("manga-ocr", "paddleocr-vl-1.6"):
+        if current_ocr_method in (
+            "manga-ocr",
+            "paddleocr-vl-1.6",
+            "hayai-ocr-v2.5-nova",
+            "baberu-ocr",
+        ):
             return gr.update(value="LLM", interactive=False)
         else:
             return gr.update(interactive=False)
