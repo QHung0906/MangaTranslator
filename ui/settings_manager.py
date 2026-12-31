@@ -133,6 +133,24 @@ PROVIDER_MODELS: Dict[str, List[str]] = {
     "9router": [],
 }
 
+API_INPAINTING_MODELS: Dict[str, List[str]] = {
+    "Google": [
+        "gemini-nano-banana-3",
+        "gemini-nano-banana-2.1",
+        "gemini-3.1-flash-image",
+        "gemini-3.1-flash-lite-image",
+        "gemini-3-pro-image",
+    ],
+    "OpenAI": [
+        "gpt-image-2.6-sunburst",
+        "gpt-image-2.6-flare",
+        "gpt-image-2.5-sunburst",
+        "gpt-image-2.5-flare",
+        "gpt-image-2",
+    ],
+    "OpenRouter": [],
+}
+
 DEFAULT_PROVIDER = DEFAULT_LLM_PROVIDER
 DEFAULT_PROVIDER_SAMPLING = get_provider_sampling_defaults(DEFAULT_PROVIDER)
 
@@ -275,6 +293,8 @@ DEFAULT_SETTINGS = {
     "outside_text_seed": 1,
     "outside_text_huggingface_token": "",
     "outside_text_inpainting_method": "flux_klein_4b",
+    "outside_text_api_provider": "Google",
+    "outside_text_api_model": "gemini-nano-banana-3",
     "outside_text_flux_backend": "sdnq",
     "outside_text_cloudflare_accounts": "",
     "outside_text_colab_server_url": "",
@@ -434,6 +454,8 @@ CANONICAL_CONFIG_KEY_ORDER: List[str] = [
     "outside_text_seed",
     "outside_text_huggingface_token",
     "outside_text_inpainting_method",
+    "outside_text_api_provider",
+    "outside_text_api_model",
     "outside_text_flux_backend",
     "outside_text_cloudflare_accounts",
     "outside_text_colab_server_url",

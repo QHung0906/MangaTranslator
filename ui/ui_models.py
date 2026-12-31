@@ -143,8 +143,10 @@ class UIOutsideTextSettings:
     seed: int = 1  # -1 = random
     huggingface_token: str = ""
     inpainting_method: str = (
-        "flux_klein_4b"  # flux_klein_9b, flux_klein_4b, flux_dev, sd_inpainting, flux_kontext, opencv, none
+        "flux_klein_4b"  # flux_klein_9b, flux_klein_4b, flux_dev, sd_inpainting, flux_kontext, lama_manga, api, opencv, none
     )
+    api_provider: str = "Google"
+    api_model: str = "gemini-nano-banana-3"
     flux_backend: str = "sdnq"  # "sdcpp", "sdnq", "nunchaku" (Kontext only), "cloudflare", "remote_colab"
     cloudflare_accounts: str = ""
     colab_server_url: str = ""
@@ -345,6 +347,8 @@ class UIConfigState:
             "outside_text_seed": self.outside_text.seed,
             "outside_text_huggingface_token": self.outside_text.huggingface_token,
             "outside_text_inpainting_method": self.outside_text.inpainting_method,
+            "outside_text_api_provider": self.outside_text.api_provider,
+            "outside_text_api_model": self.outside_text.api_model,
             "outside_text_flux_backend": self.outside_text.flux_backend,
             "outside_text_cloudflare_accounts": self.outside_text.cloudflare_accounts,
             "outside_text_colab_server_url": self.outside_text.colab_server_url,
@@ -526,6 +530,14 @@ class UIConfigState:
                 inpainting_method=data.get(
                     "outside_text_inpainting_method",
                     defaults.get("outside_text_inpainting_method", "flux_klein_4b"),
+                ),
+                api_provider=data.get(
+                    "outside_text_api_provider",
+                    defaults.get("outside_text_api_provider", "Google"),
+                ),
+                api_model=data.get(
+                    "outside_text_api_model",
+                    defaults.get("outside_text_api_model", "gemini-nano-banana-3"),
                 ),
                 flux_backend=data.get(
                     "outside_text_flux_backend",
@@ -1049,6 +1061,8 @@ def map_ui_to_backend_config(
         seed=ui_state.outside_text.seed,
         huggingface_token=ui_state.outside_text.huggingface_token,
         inpainting_method=ui_state.outside_text.inpainting_method,
+        api_provider=ui_state.outside_text.api_provider,
+        api_model=ui_state.outside_text.api_model,
         flux_backend=ui_state.outside_text.flux_backend,
         cloudflare_accounts=ui_state.outside_text.cloudflare_accounts,
         colab_server_url=ui_state.outside_text.colab_server_url,

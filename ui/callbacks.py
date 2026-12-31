@@ -77,7 +77,7 @@ def _flux_backend_choices(method: str):
         return [
             ("sd.cpp", "sdcpp"),
         ]
-    if method in ("lama_manga", "opencv", "none"):
+    if method in ("lama_manga", "api", "opencv", "none"):
         return [
             ("sd.cpp", "sdcpp"),
             ("SDNQ", "sdnq"),
@@ -93,6 +93,7 @@ def _flux_backend_choices(method: str):
 
 _INPAINTING_METHOD_CHOICES_LOCAL = [
     ("LaMa Manga (<0.5GB VRAM, Fast)", "lama_manga"),
+    ("API (Paid: Google / OpenAI / OpenRouter)", "api"),
     ("Flux.3 Image Klein", "flux3_klein"),
     ("Flux.2 Klein 4B", "flux_klein_4b"),
     ("Flux.2 Klein 9B", "flux_klein_9b"),
@@ -237,6 +238,8 @@ def _build_ui_state_from_args(args: tuple, is_batch: bool) -> UIConfigState:
         outside_text_enabled_val,
         outside_text_seed_val,
         outside_text_inpainting_method_val,
+        outside_text_api_provider_val,
+        outside_text_api_model_val,
         outside_text_flux_backend_val,
         outside_text_cloudflare_accounts_val,
         outside_text_colab_server_url_val,
@@ -337,6 +340,8 @@ def _build_ui_state_from_args(args: tuple, is_batch: bool) -> UIConfigState:
             seed=int(outside_text_seed_val),
             huggingface_token=outside_text_huggingface_token_val,
             inpainting_method=outside_text_inpainting_method_val,
+            api_provider=outside_text_api_provider_val,
+            api_model=str(outside_text_api_model_val or "").strip(),
             flux_backend=outside_text_flux_backend_val,
             cloudflare_accounts=(
                 "\n".join(__import__("core.services.credentials", fromlist=["get_secure_cloudflare_accounts"]).get_secure_cloudflare_accounts())
@@ -1513,6 +1518,8 @@ def handle_save_config_click(*args: Any) -> str:
         outside_text_enabled_val,
         outside_text_seed_val,
         outside_text_inpainting_method_val,
+        outside_text_api_provider_val,
+        outside_text_api_model_val,
         outside_text_flux_backend_val,
         outside_text_cloudflare_accounts_val,
         outside_text_colab_server_url_val,
@@ -1600,6 +1607,8 @@ def handle_save_config_click(*args: Any) -> str:
             seed=int(outside_text_seed_val),
             huggingface_token=outside_text_huggingface_token_val,
             inpainting_method=outside_text_inpainting_method_val,
+            api_provider=outside_text_api_provider_val,
+            api_model=str(outside_text_api_model_val or "").strip(),
             flux_backend=outside_text_flux_backend_val,
             cloudflare_accounts=outside_text_cloudflare_accounts_val,
             colab_server_url=outside_text_colab_server_url_val,
@@ -2205,6 +2214,13 @@ def handle_reset_defaults_click(fonts_base_dir: Path) -> List[gr.update]:
             value=default_ui_state.outside_text.inpainting_method,
             choices=_inpainting_method_choices(
                 default_ui_state.outside_text.flux_backend
+            ),
+        ),
+        gr.update(value=default_ui_state.outside_text.api_provider),
+        gr.update(
+            value=default_ui_state.outside_text.api_model,
+            choices=settings_manager.API_INPAINTING_MODELS.get(
+                default_ui_state.outside_text.api_provider, []
             ),
         ),
         gr.update(

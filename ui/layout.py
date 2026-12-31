@@ -64,13 +64,14 @@ def _flux_backend_choices(method: str):
         return _FLUX_BACKEND_CHOICES_FLUX3
     if method == "fibo2_edit_turbo":
         return _FLUX_BACKEND_CHOICES_SDCPP_ONLY
-    if method in ("lama_manga", "opencv", "none"):
+    if method in ("lama_manga", "api", "opencv", "none"):
         return _FLUX_BACKEND_CHOICES_KLEIN
     return _FLUX_BACKEND_CHOICES_DEFAULT
 
 
 _INPAINTING_METHOD_CHOICES_LOCAL = [
     ("LaMa Manga (<0.5GB VRAM, Fast)", "lama_manga"),
+    ("API (Paid: Google / OpenAI / OpenRouter)", "api"),
     ("Flux.3 Image Klein", "flux3_klein"),
     ("Flux.2 Klein 4B", "flux_klein_4b"),
     ("Flux.2 Klein 9B", "flux_klein_9b"),
@@ -120,7 +121,8 @@ def _compute_outside_text_control_states(
     is_opencv = method == "opencv"
     is_none = method == "none"
     is_lama = method == "lama_manga"
-    is_no_flux = is_opencv or is_none or is_lama
+    is_api = method == "api"
+    is_no_flux = is_opencv or is_none or is_lama or is_api
     is_kontext = method == "flux_kontext"
     is_klein_family = method in KLEIN_PIPELINE_METHODS
     is_klein = method in ("flux_klein_9b", "flux_klein_4b")
@@ -131,6 +133,7 @@ def _compute_outside_text_control_states(
     backend_choices = _flux_backend_choices(method)
     backend_visible = not is_no_flux
 
+    show_api = is_api
     show_low_vram = (not is_no_flux) and (not is_cf) and (not is_colab) and (valid_backend == "sdnq")
     show_sdcpp = (not is_no_flux) and (not is_cf) and (not is_colab) and (valid_backend == "sdcpp")
     show_cf_accounts = (not is_no_flux) and is_cf
@@ -157,7 +160,11 @@ def _compute_outside_text_control_states(
         seed_update = gr.update(interactive=False)
         group_regions_update = gr.update(visible=False, interactive=False, value=False)
         upscale_update = gr.update(visible=False, interactive=False)
-        lum_update = gr.update(visible=False, interactive=False, value=False)
+        lum_update = (
+            gr.update(visible=True, interactive=True)
+            if (is_api or is_lama)
+            else gr.update(visible=False, interactive=False, value=False)
+        )
     elif is_cf:
         if is_klein:
             steps_update = gr.update(interactive=False, value=4, maximum=12)
@@ -226,6 +233,7 @@ def _compute_outside_text_control_states(
         "inpainting_choices": inpainting_choices,
         "backend_choices": backend_choices,
         "backend_visible": backend_visible,
+        "show_api": show_api,
         "show_low_vram": show_low_vram,
         "show_sdcpp": show_sdcpp,
         "show_cf_accounts": show_cf_accounts,
@@ -2238,10 +2246,35 @@ def create_layout(
                                     choices=_inpainting_method_choices(_initial_backend),
                                     label="Inpainting Method",
                                     info=(
-                                        "Klein/Dev/SD models run via local or Cloudflare. "
-                                        "Kontext does not shift colors, but is more dated."
+                                        "LaMa Manga is fast & local (<1GB VRAM). "
+                                        "API uses paid Google/OpenAI/OpenRouter image-editing models."
                                     ),
                                 )
+                                _initial_api_provider = saved_settings.get(
+                                    "outside_text_api_provider", "Google"
+                                )
+                                with gr.Column(
+                                    visible=_initial_method == "api",
+                                    elem_id="outside_text_api_group",
+                                ) as outside_text_api_group:
+                                    outside_text_api_provider = gr.Radio(
+                                        choices=["Google", "OpenAI", "OpenRouter"],
+                                        value=_initial_api_provider,
+                                        label="API Image-Edit Provider",
+                                        info="Uses the matching API key configured in Translation settings (or env var). Paid per image.",
+                                    )
+                                    outside_text_api_model = gr.Dropdown(
+                                        choices=settings_manager.API_INPAINTING_MODELS.get(
+                                            _initial_api_provider, []
+                                        ),
+                                        value=saved_settings.get(
+                                            "outside_text_api_model",
+                                            "gemini-nano-banana-3",
+                                        ),
+                                        allow_custom_value=True,
+                                        label="API Image-Edit Model",
+                                        info="Select a preset or type a custom model ID (required for OpenRouter).",
+                                    )
                                 _is_kontext = _initial_method == "flux_kontext"
                                 _is_klein_model = _initial_method in (
                                     "flux_klein_9b",
@@ -3031,6 +3064,8 @@ def create_layout(
             outside_text_enabled,
             outside_text_seed,
             outside_text_inpainting_method,
+            outside_text_api_provider,
+            outside_text_api_model,
             outside_text_flux_backend_state,
             outside_text_cloudflare_accounts,
             outside_text_colab_server_url,
@@ -3181,6 +3216,8 @@ def create_layout(
             outside_text_enabled,
             outside_text_seed,
             outside_text_inpainting_method,
+            outside_text_api_provider,
+            outside_text_api_model,
             outside_text_flux_backend,
             outside_text_flux_backend_state,
             outside_text_cloudflare_accounts,
@@ -3325,6 +3362,8 @@ def create_layout(
             outside_text_enabled,
             outside_text_seed,
             outside_text_inpainting_method,
+            outside_text_api_provider,
+            outside_text_api_model,
             outside_text_flux_backend_state,
             outside_text_cloudflare_accounts,
             outside_text_colab_server_url,
@@ -3478,6 +3517,8 @@ def create_layout(
             outside_text_enabled,
             outside_text_seed,
             outside_text_inpainting_method,
+            outside_text_api_provider,
+            outside_text_api_model,
             outside_text_flux_backend_state,
             outside_text_cloudflare_accounts,
             outside_text_colab_server_url,
@@ -3980,6 +4021,7 @@ def create_layout(
                 gr.update(interactive=st["inpaint_colored_bubbles_interactive"]),
                 gr.update(visible=st["show_cf_accounts"]),
                 gr.update(visible=st["show_colab_url"]),
+                gr.update(visible=st["show_api"]),
             )
 
         outside_text_inpainting_method.change(
@@ -4012,16 +4054,28 @@ def create_layout(
                 inpaint_colored_bubbles,
                 outside_text_cloudflare_group,
                 outside_text_colab_group,
+                outside_text_api_group,
             ],
+            queue=False,
+        )
+
+        def _update_api_inpainting_models(provider: str):
+            choices = settings_manager.API_INPAINTING_MODELS.get(provider, [])
+            default_val = choices[0] if choices else ""
+            return gr.update(choices=choices, value=default_val)
+
+        outside_text_api_provider.change(
+            fn=_update_api_inpainting_models,
+            inputs=[outside_text_api_provider],
+            outputs=[outside_text_api_model],
             queue=False,
         )
 
         def _update_luminance_interactivity(
             upscale_small_crops: bool, group_regions: bool, method: str, backend: str
         ):
-            """Luminance correction is available for Klein crops."""
-            is_klein = method in ("flux_klein_9b", "flux_klein_4b")
-            if not is_klein:
+            """Luminance correction is available for Klein crops, LaMa, and API edit."""
+            if method not in ("flux_klein_9b", "flux_klein_4b", "api", "lama_manga"):
                 return gr.update(interactive=False, visible=False, value=False)
 
             return gr.update(
@@ -4102,6 +4156,7 @@ def create_layout(
                 gr.update(interactive=st["inpaint_colored_bubbles_interactive"]),
                 gr.update(visible=st["show_cf_accounts"]),
                 gr.update(visible=st["show_colab_url"]),
+                gr.update(visible=st["show_api"]),
             )
 
         outside_text_flux_backend.change(
@@ -4134,6 +4189,7 @@ def create_layout(
                 inpaint_colored_bubbles,
                 outside_text_cloudflare_group,
                 outside_text_colab_group,
+                outside_text_api_group,
             ],
             queue=False,
         )
