@@ -19,6 +19,7 @@ class UnifiedCache:
 
         self._lock = threading.Lock()
         self._yolo_cache = LRUCache(max_size=1)
+        self._layout_cache = LRUCache(max_size=2)
         self._sam_cache = LRUCache(max_size=1)
         self._translation_cache = LRUCache(max_size=1)
         self._manga_ocr_cache = LRUCache(max_size=20)
@@ -78,6 +79,25 @@ class UnifiedCache:
         """
         data_bytes = pickle.dumps(data, protocol=pickle.HIGHEST_PROTOCOL)
         return hashlib.sha256(data_bytes).hexdigest()[:16]
+
+    def get_layout_cache_key(self, image: Image.Image, model_path: str) -> str:
+        image_hash = self._hash_image(image)
+        model_hash = hashlib.sha256(str(model_path).encode()).hexdigest()[:16]
+        return hashlib.sha256(f"rfdetr_{image_hash}_{model_hash}".encode()).hexdigest()
+
+    def get_layout_detection(self, cache_key: str) -> Optional[Any]:
+        with self._lock:
+            return self._layout_cache.get(cache_key)
+
+    def set_layout_detection(
+        self, cache_key: str, results: Any, verbose: bool = False
+    ) -> None:
+        with self._lock:
+            self._layout_cache.put(cache_key, results)
+        log_message(
+            f"  - Cached RF-DETR layout detection (cache size: {len(self._layout_cache.cache)})",
+            verbose=verbose,
+        )
 
     def get_yolo_cache_key(
         self, image: Image.Image, model_path: str, confidence: float

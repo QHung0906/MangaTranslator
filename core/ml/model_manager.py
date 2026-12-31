@@ -21,7 +21,13 @@ from transformers import (
 )
 from ultralytics import YOLO
 
-from core.device import empty_cache, get_best_device, get_best_dtype, get_device_info
+from core.device import (
+    empty_cache,
+    get_best_device,
+    get_best_dtype,
+    get_device_info,
+    is_pre_ampere_cuda,
+)
 from core.ml.rtdetr_adapter import RTDetrYOLOAdapter
 from core.ml.sdcpp_server import SDCppServerManager
 from utils.exceptions import ModelError
@@ -39,6 +45,7 @@ class ModelType(Enum):
     RTDETR_CONJOINED_BUBBLE = "rtdetr_conjoined_bubble"
     YOLO_OSBTEXT = "yolo_osbtext"
     YOLO_PANEL = "yolo_panel"
+    RFDETR_COMIC_LAYOUT = "rfdetr_comic_layout"
     SAM2 = "sam2"
     SAM3 = "sam3"
     MANGA_OCR = "manga_ocr"
@@ -138,6 +145,9 @@ class ModelManager:
             ModelType.YOLO_OSBTEXT: (model_dir / "yolo" / "animetext_yolov12x.pt"),
             ModelType.YOLO_PANEL: (
                 model_dir / "yolo" / "manga109_v2023.12.07_l_yolov11.pt"
+            ),
+            ModelType.RFDETR_COMIC_LAYOUT: (
+                model_dir / "detection" / "rfdetr" / "model.safetensors"
             ),
             ModelType.MANGA_OCR: (model_dir / "manga-ocr-base"),
             ModelType.PADDLE_OCR_VL: (model_dir / "paddleocr-vl-1.6"),
@@ -268,6 +278,10 @@ class ModelManager:
         repos[ModelType.LAMA_MANGA] = {
             "repo_id": "mayocream/LaMa-Manga",
             "filename": "lama-manga.safetensors",
+        }
+        repos[ModelType.RFDETR_COMIC_LAYOUT] = {
+            "repo_id": "meangrinch/rfdetr-seg-2xlarge-comic-layout",
+            "filename": "model.safetensors",
         }
         repos[ModelType.FLUX_KLEIN_SDCPP_VAE] = {
             "repo_id": "Comfy-Org/flux2-dev",
@@ -1619,6 +1633,75 @@ class ModelManager:
             self._text_sam_parked = False
             log_message("SAM-TS-L text segmentation model unloaded.", verbose=verbose)
 
+    def _import_sdnq(self, verbose: bool = False) -> None:
+        """Disable SDNQ Triton kernels on pre-Ampere CUDA (cc < 8.0) before importing sdnq."""
+        logging.getLogger("sdnq").setLevel(
+            logging.WARNING if verbose else logging.ERROR
+        )
+        if is_pre_ampere_cuda(self.device):
+            os.environ.setdefault("SDNQ_USE_TRITON_MM", "0")
+            os.environ.setdefault("SDNQ_USE_TORCH_COMPILE", "0")
+        from sdnq import SDNQConfig  # noqa: F401
+
+    def _apply_sdnq_options(
+        self, models, *, dtype: Optional[torch.dtype] = None, verbose: bool = False
+    ) -> None:
+        """Enable SDNQ INT8 MatMul on Ampere+ GPUs with Triton; skip on pre-Ampere CUDA."""
+        from sdnq.common import use_torch_compile as triton_is_available
+        from sdnq.loader import apply_sdnq_options_to_model
+
+        has_gpu = (self.device.type == "cuda" and torch.cuda.is_available()) or (
+            self.device.type == "xpu"
+            and hasattr(torch, "xpu")
+            and torch.xpu.is_available()
+        )
+        use_quantized_matmul = (
+            triton_is_available and has_gpu and not is_pre_ampere_cuda(self.device)
+        )
+        for model in models:
+            if model is None:
+                continue
+            apply_sdnq_options_to_model(
+                model,
+                use_quantized_matmul=use_quantized_matmul,
+                dtype=self.dtype if dtype is None else dtype,
+            )
+
+    def load_rfdetr_comic_layout(
+        self, token: Optional[str] = None, verbose: bool = False
+    ):
+        """Load RF-DETR-Seg 2XL comic layout detector (FP16 on GPU, FP32 on CPU)."""
+        with self._lock:
+            if self.is_loaded(ModelType.RFDETR_COMIC_LAYOUT):
+                return self.models[ModelType.RFDETR_COMIC_LAYOUT]
+
+            log_message(
+                "Loading RF-DETR-Seg 2XL comic layout model...", verbose=verbose
+            )
+            from core.ml.rfdetr_layout import build_rfdetr_comic_layout_predictor
+
+            hf_info = self.model_hf_repos[ModelType.RFDETR_COMIC_LAYOUT]
+            weights_path = self._ensure_hf_file(
+                hf_info["repo_id"],
+                hf_info["filename"],
+                self.model_paths[ModelType.RFDETR_COMIC_LAYOUT],
+                token=token or self.hf_token,
+                verbose=verbose,
+            )
+            detector = build_rfdetr_comic_layout_predictor(weights_path, self.device)
+            self.models[ModelType.RFDETR_COMIC_LAYOUT] = detector
+            log_message("RF-DETR-Seg 2XL comic layout model loaded.", verbose=verbose)
+            return detector
+
+    def unload_rfdetr_comic_layout(self, verbose: bool = False):
+        if self.is_loaded(ModelType.RFDETR_COMIC_LAYOUT):
+            self.unload_model(
+                ModelType.RFDETR_COMIC_LAYOUT, force_gc=True, verbose=verbose
+            )
+            log_message(
+                "RF-DETR-Seg 2XL comic layout model unloaded.", verbose=verbose
+            )
+
     def load_lama_manga(self, verbose: bool = False):
         """Load the manga-finetuned Big-LaMa inpainting model through spandrel."""
         with self._lock:
@@ -1665,7 +1748,8 @@ class ModelManager:
             log_message("Loading Flux.3 Image Klein SDNQ model...", verbose=verbose)
             try:
                 from diffusers import ComponentsManager, ModularPipeline
-                from sdnq import SDNQConfig  # noqa: F401
+
+                self._import_sdnq(verbose=verbose)
 
                 repo_id = self.model_hf_repos[ModelType.FLUX3_KLEIN_SDNQ_PIPELINE][
                     "repo_id"
@@ -1681,6 +1765,9 @@ class ModelManager:
                     repo_id, components_manager=components_manager
                 )
                 pipeline.load_components(dtype=self.dtype, cache_dir=cache_dir)
+                te_model = getattr(getattr(pipeline, "text_encoder", None), "model", None)
+                if te_model is not None and hasattr(te_model, "visual"):
+                    del te_model.visual
                 self._apply_sdnq_options(
                     (pipeline.transformer, pipeline.text_encoder), verbose=verbose
                 )
@@ -1710,7 +1797,8 @@ class ModelManager:
             log_message("Loading Qwen-Image 2.1 Turbo SDNQ model...", verbose=verbose)
             try:
                 from diffusers import QwenImage21Pipeline
-                from sdnq import SDNQConfig  # noqa: F401
+
+                self._import_sdnq(verbose=verbose)
 
                 repo_id = self.model_hf_repos[ModelType.QWEN_IMAGE_21_SDNQ_PIPELINE][
                     "repo_id"

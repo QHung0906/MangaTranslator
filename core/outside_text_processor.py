@@ -831,19 +831,63 @@ def prepare_outside_text_work(
         outside_detector = OutsideTextDetector(
             device=config.device, hf_token=config.outside_text.huggingface_token
         )
-        outside_text_results = outside_detector.detect_outside_text(
-            str(image_path),
-            yolo_model_path=config.yolo_model_path,
-            confidence=config.outside_text.osb_confidence,
-            conjoined_confidence=config.detection.conjoined_confidence,
-            verbose=verbose,
-            image_override=pil_image,
-            existing_bubbles=bubble_data,
-            text_free_boxes=text_free_boxes,
-            bubble_detector_model=config.detection.bubble_detector_model,
-            min_area_ignore_ratio=config.outside_text.min_area_ignore_ratio,
-            text_free_only=config.outside_text.osb_text_free_only,
-        )
+        if config.detection.seg_model == "rfdetr":
+            from core.caching import get_cache
+            from core.ml.model_manager import get_model_manager
+            from core.ml.rfdetr_layout import (
+                CLASS_NARRATION_BLOCK,
+                CLASS_SFX_TEXT,
+                detect_comic_layout,
+            )
+
+            manager = get_model_manager()
+            try:
+                layout = detect_comic_layout(
+                    pil_image,
+                    manager,
+                    get_cache(),
+                    config.outside_text.osb_confidence,
+                    token=config.outside_text.huggingface_token,
+                    verbose=verbose,
+                )
+                class_ids = (
+                    (CLASS_NARRATION_BLOCK,)
+                    if config.outside_text.osb_text_free_only
+                    else (CLASS_NARRATION_BLOCK, CLASS_SFX_TEXT)
+                )
+                osb_layout = layout.filter(
+                    class_ids=class_ids,
+                    min_confidence=config.outside_text.osb_confidence,
+                )
+                outside_text_results = [
+                    (
+                        (
+                            int(round(float(box[0]))),
+                            int(round(float(box[1]))),
+                            int(round(float(box[2]))),
+                            int(round(float(box[3]))),
+                        ),
+                        float(osb_layout.confidence[idx]),
+                    )
+                    for idx, box in enumerate(osb_layout.xyxy)
+                ]
+            finally:
+                # Release RF-DETR weights on 4GB GPUs before SAM-TS-L / LaMa / OCR load
+                manager.unload_rfdetr_comic_layout(verbose=verbose)
+        else:
+            outside_text_results = outside_detector.detect_outside_text(
+                str(image_path),
+                yolo_model_path=config.yolo_model_path,
+                confidence=config.outside_text.osb_confidence,
+                conjoined_confidence=config.detection.conjoined_confidence,
+                verbose=verbose,
+                image_override=pil_image,
+                existing_bubbles=bubble_data,
+                text_free_boxes=text_free_boxes,
+                bubble_detector_model=config.detection.bubble_detector_model,
+                min_area_ignore_ratio=config.outside_text.min_area_ignore_ratio,
+                text_free_only=config.outside_text.osb_text_free_only,
+            )
 
         if not outside_text_results:
             log_message("No outside text regions found", verbose=verbose)

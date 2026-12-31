@@ -9,6 +9,12 @@ from PIL import Image
 from core.caching import get_cache
 from core.device import get_best_device
 from core.ml.model_manager import ModelType, get_model_manager
+from core.ml.rfdetr_layout import (
+    CLASS_FRAME,
+    CLASS_NARRATION_BLOCK,
+    CLASS_SPEECH_BUBBLE,
+    detect_comic_layout,
+)
 from utils.exceptions import ImageProcessingError, ModelError
 from utils.logging import log_message
 
@@ -1394,6 +1400,50 @@ def detect_speech_bubbles(
 
     model_manager = get_model_manager()
     cache = get_cache()
+
+    if seg_model == "rfdetr":
+        layout = detect_comic_layout(
+            image_pil,
+            model_manager,
+            cache,
+            confidence,
+            token=osb_text_hf_token,
+            verbose=verbose,
+        )
+        primary_layout = layout.filter(
+            class_ids=(CLASS_SPEECH_BUBBLE,), min_confidence=confidence
+        )
+        narration_layout = layout.filter(
+            class_ids=(CLASS_NARRATION_BLOCK,), min_confidence=confidence
+        )
+        text_free_boxes = [box.tolist() for box in narration_layout.xyxy]
+        img_h, img_w = image_cv.shape[:2]
+        for idx in range(len(primary_layout)):
+            x0_f, y0_f, x1_f, y1_f = primary_layout.xyxy[idx].tolist()
+            bbox = (
+                int(round(x0_f)),
+                int(round(y0_f)),
+                int(round(x1_f)),
+                int(round(y1_f)),
+            )
+            mask = primary_layout.extract_mask(idx)
+            if mask is None:
+                mask = _build_rect_mask_from_box(bbox, img_h, img_w)
+            detections.append(
+                {
+                    "bbox": bbox,
+                    "confidence": float(primary_layout.confidence[idx]),
+                    "class": "speech_bubble",
+                    "sam_mask": mask,
+                }
+            )
+        log_message(
+            f"RF-DETR-Seg detected {len(detections)} speech bubble(s) and "
+            f"{len(text_free_boxes)} narration block(s)",
+            verbose=verbose,
+        )
+        return detections, text_free_boxes
+
     is_rtdetr_primary = (
         bubble_detector_model == "rtdetr"
         or str(model_path).lower() == "rtdetr"
@@ -1954,6 +2004,8 @@ def detect_panels(
     device=None,
     verbose=False,
     image_override: Optional[Image.Image] = None,
+    seg_model: str = "yolo",
+    osb_text_hf_token: str = "",
 ) -> List[Tuple[int, int, int, int]]:
     """Detect manga/comic panels using YOLO model.
 
@@ -1992,6 +2044,39 @@ def detect_panels(
         raise ImageProcessingError(f"Error loading image: {e}")
 
     model_manager = get_model_manager()
+    if seg_model == "rfdetr":
+        try:
+            cache = get_cache()
+            layout = detect_comic_layout(
+                image_pil,
+                model_manager,
+                cache,
+                confidence,
+                token=osb_text_hf_token,
+                verbose=verbose,
+            )
+            frames = layout.filter(class_ids=(CLASS_FRAME,), min_confidence=confidence)
+            panel_boxes = []
+            for box in frames.xyxy:
+                x0_f, y0_f, x1_f, y1_f = box.tolist()
+                if (x1_f - x0_f) < 20 or (y1_f - y0_f) < 20:
+                    continue
+                panel_boxes.append(
+                    (
+                        int(round(x0_f)),
+                        int(round(y0_f)),
+                        int(round(x1_f)),
+                        int(round(y1_f)),
+                    )
+                )
+            return panel_boxes
+        except Exception as e:
+            log_message(
+                f"RF-DETR panel detection failed: {e}. Proceeding without panel information.",
+                always_print=True,
+            )
+            return []
+
     try:
         panel_model = model_manager.load_yolo_panel(verbose=verbose)
     except Exception as e:

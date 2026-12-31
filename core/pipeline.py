@@ -896,7 +896,7 @@ def translate_and_render(
 
     # Trigger non-blocking background check for remote Colab inpainting servers during Detect/OCR
     if (
-        (config.outside_text.enabled or config.cleaning.inpaint_colored_bubbles)
+        (config.outside_text.enabled or _inpaints_colored_bubbles(config))
         and getattr(config.outside_text, "flux_backend", None) == "remote_colab"
         and getattr(config.outside_text, "colab_server_url", None)
     ):
@@ -1041,6 +1041,8 @@ def translate_and_render(
                 confidence=config.detection.panel_confidence,
                 device=device,
                 verbose=verbose,
+                seg_model=config.detection.seg_model,
+                osb_text_hf_token=config.outside_text.huggingface_token,
             )
             if debug_panels:
                 log_message(
@@ -1518,6 +1520,8 @@ def translate_and_render(
                             confidence=config.detection.panel_confidence,
                             device=config.device,
                             verbose=verbose,
+                            seg_model=config.detection.seg_model,
+                            osb_text_hf_token=config.outside_text.huggingface_token,
                         )
                         if debug_panels:
                             log_message(
@@ -1549,7 +1553,16 @@ def translate_and_render(
                             confidence=config.detection.panel_confidence,
                             device=config.device,
                             verbose=verbose,
+                            seg_model=config.detection.seg_model,
+                            osb_text_hf_token=config.outside_text.huggingface_token,
                         )
+                        if (
+                            config.detection.seg_model == "rfdetr"
+                            and not config.outside_text.enabled
+                        ):
+                            from core.ml.model_manager import get_model_manager
+
+                            get_model_manager().unload_rfdetr_comic_layout(verbose=verbose)
                         if panels:
                             log_message(
                                 f"Detected {len(panels)} panels for sorting",
@@ -2617,8 +2630,8 @@ def translate_and_render(
                                         config.cleaning.roi_shrink_px,
                                         processing_scale,
                                         verbose=verbose,
-                                        classify_colored=(
-                                            config.cleaning.inpaint_colored_bubbles
+                                        classify_colored=_inpaints_colored_bubbles(
+                                            config
                                         ),
                                     )
 
