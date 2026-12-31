@@ -10,10 +10,9 @@ from pathlib import Path
 import torch
 
 DEFAULT_KLEIN_PROMPT = (
-    "Remove all text, including hand-drawn Japanese sound effects and onomatopoeia. "
-    "Preserve character line art, screentones, panel borders, and background details "
-    "exactly as they appear. Maintain the original contrast and shading, leaving every "
-    "area where text or a sound effect was completely blank."
+    "Remove all text, symbols, heart icons, and emojis, including hand-drawn Japanese sound effects and onomatopoeia. "
+    "Preserve character line art, screentones, panel borders, and background details exactly as they appear. "
+    "Maintain the original contrast and shading, leaving every area where text, sound effects, or symbols were completely blank."
 )
 
 REPO_MAP = {
@@ -48,6 +47,8 @@ def export_embeddings(variant: str = "4b", custom_prompt: str = "", output_dir: 
     print("[*] Loading pipeline for prompt encoding...")
     pipe = Flux2KleinPipeline.from_pretrained(
         repo_id,
+        transformer=None,
+        vae=None,
         torch_dtype=torch.bfloat16,
     )
 

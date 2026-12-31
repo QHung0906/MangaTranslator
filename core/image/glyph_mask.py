@@ -20,13 +20,10 @@ STRIDE = 768
 REFERENCE_DILATION = 7
 MIN_DILATION = 2
 THRESHOLD = 0.5
-# LaMa masks also take the glyphs the model finds inside each text box with the page at
-# twice its text scale. Hollow and outlined SFX that the reference scale half-misses
-# come out whole there, but outside text boxes that scale marks hair and hatching
-UPSCALED_FACTOR = 2
-# Composites also take fainter glyph parts connected to confident ones: a missed
-# outline tail would survive the paste, while extra coverage only costs a little art
-COMPOSITE_LOW_THRESHOLD = 0.15
+# Disable 2x upscaling (marks hair/hatching as text and doubles GPU load)
+UPSCALED_FACTOR = 1
+# Raised from 0.15 to prevent bridging confident glyphs to hair/hatching lines
+COMPOSITE_LOW_THRESHOLD = 0.38
 # Tone matching of edit-model redraws samples flat pixels (level range within the
 # window) where the redraw is within the tolerance of the original, and smooths the
 # offset over a scale in dilation radii
@@ -210,8 +207,14 @@ def refine_mask_to_glyphs(
         x1, y1 = min(img_w, x + w + radius), min(img_h, y + h + radius)
         region = labels[y0:y1, x0:x1] == label
         glyphs = _glyph_pixels(glyph_prob[y0:y1, x0:x1], low_threshold)
-        glyphs = glyphs.astype(np.uint8)
-        glyphs = cv2.dilate(glyphs, kernel).astype(bool) & region
+        # Keep only glyph components anchored inside the region so stray outside marks
+        # cannot dilate across the box boundary (Koharu measure.rs near check)
+        g_count, g_labels = cv2.connectedComponents(glyphs.astype(np.uint8), connectivity=8)
+        if g_count > 1:
+            anchored = np.unique(g_labels[glyphs & region])
+            anchored = anchored[anchored != 0]
+            glyphs = np.isin(g_labels, anchored)
+        glyphs = cv2.dilate(glyphs.astype(np.uint8), kernel).astype(bool) & region
         refined[y0:y1, x0:x1] |= glyphs if glyphs.any() else region
     return refined
 
@@ -376,8 +379,15 @@ def composite_glyphs(
             # edge stay fully redrawn there
             inside = distance_transform_edt(glyphs | ~region)
             alpha = np.clip(inside / feather, 0.0, 1.0) * glyphs
+            # Stay clear of the glyph mask edges when sampling tone offsets (Koharu tone.rs CLEAR)
+            clear_border = cv2.dilate(
+                glyphs.astype(np.uint8), np.ones((7, 7), np.uint8)
+            ).astype(bool)
             redraw = _match_tone(
-                before[crop], after[crop], region & ~glyphs, TONE_SIGMA_RADII * radius
+                before[crop],
+                after[crop],
+                region & ~glyphs & ~clear_border,
+                TONE_SIGMA_RADII * radius,
             )
         a = alpha[..., None]
         blended = redraw * a + before[crop].astype(np.float32) * (1 - a)

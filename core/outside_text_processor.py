@@ -21,6 +21,17 @@ from core.batch_coordinator import (
     paste_image_region,
 )
 from core.config import MangaTranslatorConfig
+from core.image.glyph_mask import (
+    COMPOSITE_LOW_THRESHOLD,
+    THRESHOLD as GLYPH_THRESHOLD,
+    glyph_dilation_radius,
+    group_glyphs,
+    verified_glyph_box,
+    texts_sharing_detections,
+    composite_glyphs,
+    refine_mask_to_glyphs,
+)
+from core.image.page_glyph_map import PageGlyphMap
 from core.image.image_utils import cv2_to_pil, pil_to_cv2, process_bubble_image_cached
 from core.image.inpainting import FluxKleinInpainter, FluxKontextInpainter
 from core.image.ocr_detection import OutsideTextDetector, extract_text_with_manga_ocr
@@ -40,6 +51,465 @@ OSB_COLOR_TOLERANCE = 15
 OSB_EXPANSION_PX = 2
 OSB_WHITE_SNAP_THRESH = 245
 OSB_BLACK_SNAP_THRESH = 10
+OSB_COLOR_PAGE_MIN_FRACTION = 0.05
+OSB_GLYPH_HUE_MIN_SHARE = 0.6
+OSB_RECOVERY_CONFIDENCE = 0.2
+OSB_RECOVERY_REFERENCE_CONFIDENCE = 0.5
+
+
+def _extract_ink_glyph_mask(
+    img_arr: np.ndarray,
+    region_mask: np.ndarray,
+    fill_color: Tuple[int, int, int],
+    glyph_prob: Optional[np.ndarray] = None,
+    dilate_px: int = 2,
+) -> np.ndarray:
+    """Narrow a box/contour mask down to actual text strokes + anti-aliasing halo."""
+    if not np.any(region_mask):
+        return np.zeros_like(region_mask, dtype=bool)
+
+    if glyph_prob is not None:
+        refined = refine_mask_to_glyphs(
+            region_mask,
+            glyph_prob,
+            radius=dilate_px,
+            low_threshold=COMPOSITE_LOW_THRESHOLD,
+        )
+        # Only adopt refined when it strictly narrows a larger box without dropping everything
+        if np.any(refined) and np.count_nonzero(refined) < np.count_nonzero(region_mask):
+            return refined
+
+    # When region_mask is a filled rectangle covering both paper and ink, keep only ink strokes
+    region_pixels = img_arr[region_mask]
+    bg_arr = np.array(fill_color, dtype=np.int16)
+    ink_diff = np.max(np.abs(region_pixels.astype(np.int16) - bg_arr), axis=1)
+    paper_fraction = float(np.mean(ink_diff <= 24))
+    if 0.15 < paper_fraction < 0.98:
+        ink_mask = np.zeros_like(region_mask, dtype=bool)
+        full_diff = np.max(np.abs(img_arr.astype(np.int16) - bg_arr), axis=2)
+        ink_mask[region_mask] = full_diff[region_mask] > 24
+        if np.any(ink_mask):
+            if dilate_px > 0:
+                k = 2 * dilate_px + 1
+                kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+                ink_mask = cv2.dilate(ink_mask.astype(np.uint8), kern).astype(bool) & region_mask
+            return ink_mask
+
+    return region_mask
+
+
+def split_and_fill_koharu_osb(
+    image: Image.Image,
+    fill_color: Tuple[int, int, int],
+    combined_mask: np.ndarray,
+    total_bubble_mask: Optional[np.ndarray] = None,
+    glyph_prob: Optional[np.ndarray] = None,
+    ring_px: int = 4,
+    plain_tol: int = 16,
+    line_contrast: int = 64,
+    dilate_px: int = 2,
+) -> Tuple[Image.Image, np.ndarray]:
+    """Koharu-style Ring Test + Connected-Components Split (crates/.../inpaint/flat.rs).
+
+    Plain-paper glyph pieces are filled with their sampled ring median strictly on glyph
+    pixels (never pasting a rectangular box). Pieces touching artwork or bubble lines are
+    separated into `unreached_mask` for Telea/LaMa/Flux rather than overwritten flat.
+    """
+    img_rgb = image.convert("RGB")
+    img_arr = np.array(img_rgb)
+    img_h, img_w = img_arr.shape[:2]
+
+    work_mask = np.asarray(combined_mask, dtype=bool).copy()
+    if total_bubble_mask is not None:
+        work_mask &= ~np.asarray(total_bubble_mask, dtype=bool)
+
+    unreached_mask = np.zeros((img_h, img_w), dtype=bool)
+    if not np.any(work_mask):
+        return img_rgb, unreached_mask
+
+    work_mask = _extract_ink_glyph_mask(
+        img_arr, work_mask, fill_color, glyph_prob=glyph_prob, dilate_px=dilate_px
+    )
+    if total_bubble_mask is not None:
+        work_mask &= ~np.asarray(total_bubble_mask, dtype=bool)
+    if not np.any(work_mask):
+        return img_rgb, unreached_mask
+
+    ring_kern = cv2.getStructuringElement(
+        cv2.MORPH_RECT, (2 * ring_px + 1, 2 * ring_px + 1)
+    )
+    border_kern = np.ones((3, 3), np.uint8)
+
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+        work_mask.astype(np.uint8), connectivity=8
+    )
+
+    for label in range(1, num_labels):
+        x, y, w, h, _area = stats[label]
+        pad = ring_px + 2
+        cx0, cy0 = max(0, x - pad), max(0, y - pad)
+        cx1, cy1 = min(img_w, x + w + pad), min(img_h, y + h + pad)
+
+        piece = labels[cy0:cy1, cx0:cx1] == label
+        global_covered = work_mask[cy0:cy1, cx0:cx1]
+        crop_arr = img_arr[cy0:cy1, cx0:cx1]
+
+        near = cv2.dilate(piece.astype(np.uint8), ring_kern).astype(bool)
+        ring = near & ~global_covered
+        if total_bubble_mask is not None:
+            ring &= ~np.asarray(total_bubble_mask[cy0:cy1, cx0:cx1], dtype=bool)
+
+        ring_pixels = crop_arr[ring]
+        if len(ring_pixels) < 16:
+            unreached_mask[cy0:cy1, cx0:cx1] |= piece
+            continue
+
+        med = np.median(ring_pixels, axis=0).astype(np.int16)
+        diffs = np.max(np.abs(ring_pixels.astype(np.int16) - med), axis=1)
+        mean_stray = float(np.mean(diffs))
+        most_stray = int(np.max(diffs))
+
+        if most_stray <= plain_tol:
+            paint_color = tuple(int(c) for c in med)
+            img_arr[cy0:cy1, cx0:cx1][piece] = paint_color
+            continue
+
+        if mean_stray >= 10.0 or most_stray > line_contrast:
+            # Koharu flat.rs split(): keep artwork/lines running into piece untouched
+            outer_1px = cv2.dilate(piece.astype(np.uint8), border_kern).astype(bool) & ~global_covered
+            met = outer_1px & (np.max(np.abs(crop_arr.astype(np.int16) - med), axis=2) > line_contrast)
+            if not np.any(met):
+                unreached_mask[cy0:cy1, cx0:cx1] |= piece
+                continue
+
+            under = piece & (np.max(np.abs(crop_arr.astype(np.int16) - med), axis=2) > (line_contrast // 2))
+            ink = under | met
+            i_count, i_labels = cv2.connectedComponents(ink.astype(np.uint8), connectivity=8)
+            if i_count > 1:
+                met_labels = np.unique(i_labels[met])
+                met_labels = met_labels[met_labels != 0]
+                touches_art = np.isin(i_labels, met_labels) & piece
+            else:
+                touches_art = np.zeros_like(piece, dtype=bool)
+
+            reached = piece & ~touches_art
+            if np.any(reached) and most_stray <= line_contrast * 3:
+                img_arr[cy0:cy1, cx0:cx1][reached] = tuple(int(c) for c in med)
+            if np.any(touches_art):
+                unreached_mask[cy0:cy1, cx0:cx1] |= touches_art
+            elif not np.any(reached):
+                unreached_mask[cy0:cy1, cx0:cx1] |= piece
+            continue
+
+        paint_color = tuple(int(c) for c in med)
+        img_arr[cy0:cy1, cx0:cx1][piece] = paint_color
+
+    return Image.fromarray(img_arr, mode="RGB"), unreached_mask
+
+
+def apply_koharu_safe_fill(
+    image: Image.Image,
+    fill_color: Tuple[int, int, int],
+    combined_mask: np.ndarray,
+    total_bubble_mask: Optional[np.ndarray] = None,
+    glyph_prob: Optional[np.ndarray] = None,
+    dilate_px: int = 2,
+) -> Image.Image:
+    """Fill plain-paper glyphs cleanly and Telea-inpaint any artwork-touching glyphs."""
+    filled_img, unreached_mask = split_and_fill_koharu_osb(
+        image=image,
+        fill_color=fill_color,
+        combined_mask=combined_mask,
+        total_bubble_mask=total_bubble_mask,
+        glyph_prob=glyph_prob,
+        dilate_px=dilate_px,
+    )
+    if np.any(unreached_mask):
+        arr_bgr = cv2.cvtColor(np.array(filled_img), cv2.COLOR_RGB2BGR)
+        inpainted_bgr = cv2.inpaint(
+            arr_bgr,
+            (unreached_mask.astype(np.uint8) * 255),
+            inpaintRadius=3,
+            flags=cv2.INPAINT_TELEA,
+        )
+        return Image.fromarray(cv2.cvtColor(inpainted_bgr, cv2.COLOR_BGR2RGB), mode="RGB")
+    return filled_img
+
+
+def detect_component_text_color(
+    crop_rgb: np.ndarray,
+    ref_bg_rgb: np.ndarray,
+    fallback_fill_color: tuple[int, int, int] | None = None,
+) -> tuple[int, int, int]:
+    """Detect text color using component-based stroke and outline analysis.
+
+    Distinguishes dark core vs white outline, white core vs dark outline,
+    chromatic text via LAB contrast, and fallbacks to contrast against fill.
+    """
+    ref_bg_u8 = np.asarray(ref_bg_rgb, dtype=np.uint8).reshape(1, 1, 3)
+    bg_lab = cv2.cvtColor(ref_bg_u8, cv2.COLOR_RGB2LAB)[0][0]
+    crop_gray = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2GRAY)
+
+    detected_text_color = None
+
+    crop_total_area = crop_rgb.shape[0] * crop_rgb.shape[1]
+
+    # Dark glyph components (candidate black text core)
+    ink_mask = (crop_gray < 50).astype(np.uint8) * 255
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(ink_mask)
+    dark_glyph_comps = []
+    total_dark_glyph_area = 0
+
+    for l in range(1, num_labels):
+        area = stats[l, cv2.CC_STAT_AREA]
+        if area < 10 or area > crop_total_area * 0.6:
+            continue
+        comp = (labels == l).astype(np.uint8) * 255
+        e2 = cv2.erode(comp, np.ones((2, 2), np.uint8))
+        if np.count_nonzero(e2) == 0:
+            continue
+
+        dilated = cv2.dilate(comp, np.ones((5, 5), np.uint8))
+        boundary = cv2.bitwise_and(dilated, cv2.bitwise_not(comp))
+        b_pixels = crop_gray[boundary == 255]
+        if len(b_pixels) == 0:
+            continue
+
+        bright_ratio = np.count_nonzero(b_pixels > 150) / len(b_pixels)
+        if bright_ratio >= 0.40:
+            dark_glyph_comps.append({"area": area, "bright_ratio": bright_ratio})
+            total_dark_glyph_area += area
+
+    # White glyph components (candidate white text core)
+    white_mask = (crop_gray > 200).astype(np.uint8) * 255
+    num_w, labels_w, stats_w, _ = cv2.connectedComponentsWithStats(white_mask)
+    white_glyph_comps = []
+    total_white_glyph_area = 0
+
+    for l in range(1, num_w):
+        area = stats_w[l, cv2.CC_STAT_AREA]
+        if area < 10 or area > crop_total_area * 0.6:
+            continue
+        comp = (labels_w == l).astype(np.uint8) * 255
+        e2 = cv2.erode(comp, np.ones((2, 2), np.uint8))
+        e2_area = np.count_nonzero(e2)
+        if e2_area == 0 or (e2_area / area) < 0.05:
+            continue
+
+        dilated = cv2.dilate(comp, np.ones((5, 5), np.uint8))
+        boundary = cv2.bitwise_and(dilated, cv2.bitwise_not(comp))
+        b_pixels = crop_gray[boundary == 255]
+        if len(b_pixels) == 0:
+            continue
+
+        dark_ratio = np.count_nonzero(b_pixels < 90) / len(b_pixels)
+        if dark_ratio >= 0.40:
+            white_glyph_comps.append({"area": area, "dark_ratio": dark_ratio})
+            total_white_glyph_area += area
+
+    has_dark_outlines = (
+        len(dark_glyph_comps) >= 2
+        or (len(dark_glyph_comps) == 1 and total_dark_glyph_area >= 30)
+        or total_dark_glyph_area >= 50
+    )
+    has_white_outlines = (
+        len(white_glyph_comps) >= 2
+        or (len(white_glyph_comps) == 1 and total_white_glyph_area >= 30)
+        or total_white_glyph_area >= 50
+    )
+
+    if has_dark_outlines and not has_white_outlines:
+        detected_text_color = (0, 0, 0)
+    elif has_white_outlines and not has_dark_outlines:
+        detected_text_color = (255, 255, 255)
+    elif has_dark_outlines and has_white_outlines:
+        avg_dark_ratio = float(np.mean([c["bright_ratio"] for c in dark_glyph_comps]))
+        avg_white_ratio = float(np.mean([c["dark_ratio"] for c in white_glyph_comps]))
+        if len(dark_glyph_comps) > len(white_glyph_comps) and avg_dark_ratio >= avg_white_ratio * 0.8:
+            detected_text_color = (0, 0, 0)
+        elif len(white_glyph_comps) > len(dark_glyph_comps) and avg_white_ratio >= avg_dark_ratio * 0.8:
+            detected_text_color = (255, 255, 255)
+        elif avg_dark_ratio > avg_white_ratio:
+            detected_text_color = (0, 0, 0)
+        else:
+            detected_text_color = (255, 255, 255)
+
+    # 3. Detect chromatic text via LAB contrast against background
+    if detected_text_color is None:
+        crop_lab = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        dist_map = np.linalg.norm(crop_lab - bg_lab.astype(np.float32), axis=2)
+
+        robust_max_dist = np.percentile(dist_map, 95)
+        contrast_threshold = max(30, robust_max_dist * 0.6)
+        contrast_mask = (dist_map > contrast_threshold).astype(np.uint8) * 255
+
+        kernel_3 = np.ones((3, 3), np.uint8)
+        contrast_mask = cv2.morphologyEx(contrast_mask, cv2.MORPH_CLOSE, kernel_3)
+        contrast_mask = cv2.erode(contrast_mask, np.ones((2, 2), np.uint8), iterations=1)
+
+        contours, _ = cv2.findContours(contrast_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        clean_mask = np.zeros_like(contrast_mask)
+        for cnt in contours:
+            if cv2.contourArea(cnt) >= 4:
+                cv2.drawContours(clean_mask, [cnt], -1, 255, cv2.FILLED)
+
+        text_pixels_rgb = crop_rgb[clean_mask == 255]
+        if len(text_pixels_rgb) >= 10:
+            sampled_rgb = tuple(np.median(text_pixels_rgb, axis=0).astype(int))
+            hsv = cv2.cvtColor(np.uint8([[sampled_rgb]]), cv2.COLOR_RGB2HSV)[0][0]
+            if hsv[1] >= 25:
+                detected_text_color = (int(sampled_rgb[0]), int(sampled_rgb[1]), int(sampled_rgb[2]))
+
+    # 4. Fallback for non-outlined monochrome text: contrast against fill
+    if detected_text_color is None:
+        fill_for_contrast = fallback_fill_color if fallback_fill_color is not None else (0, 0, 0)
+        fill_lum = (
+            0.299 * fill_for_contrast[0]
+            + 0.587 * fill_for_contrast[1]
+            + 0.114 * fill_for_contrast[2]
+        )
+        detected_text_color = (0, 0, 0) if fill_lum >= 128 else (255, 255, 255)
+
+    return detected_text_color
+
+
+def _is_color_page(image: Image.Image) -> bool:
+    """Determine if the image has significant color content (e.g. webtoon/color manga)."""
+    if image.mode != "RGB":
+        image = image.convert("RGB")
+    arr = np.asarray(image)
+    if arr.shape[0] > 1000 or arr.shape[1] > 1000:
+        step = 4
+        arr_sample = arr[::step, ::step]
+    else:
+        arr_sample = arr
+    hsv = cv2.cvtColor(arr_sample, cv2.COLOR_RGB2HSV)
+    sat = hsv[..., 1]
+    colored_pixels = np.count_nonzero(sat >= 30)
+    total_pixels = sat.size
+    return bool((colored_pixels / total_pixels) >= OSB_COLOR_PAGE_MIN_FRACTION)
+
+
+def _recovers_missed_text(config: MangaTranslatorConfig) -> bool:
+    """Determine whether missed OSB text should be recovered using Hi-SAM."""
+    osb_cfg = getattr(config, "outside_text", None)
+    if not osb_cfg:
+        return False
+    if getattr(osb_cfg, "osb_text_free_only", False):
+        return False
+    return bool(getattr(osb_cfg, "osb_recover_missed_text", False))
+
+
+def _recovery_confidence(osb_confidence: float) -> float:
+    """Scale detection confidence for recovered OSB regions."""
+    return max(
+        0.05,
+        min(
+            0.95,
+            osb_confidence * (OSB_RECOVERY_CONFIDENCE / OSB_RECOVERY_REFERENCE_CONFIDENCE),
+        ),
+    )
+
+
+def _glyph_hue(
+    pil_image: Image.Image,
+    text_bounds: tuple[int, int, int, int],
+    glyph_prob: np.ndarray,
+    min_share: float = OSB_GLYPH_HUE_MIN_SHARE,
+) -> tuple[int, int, int] | None:
+    """Extract dominant chromatic hue from glyph pixels in a color page."""
+    if glyph_prob is None:
+        return None
+    x1, y1, x2, y2 = [int(c) for c in text_bounds]
+    if x2 <= x1 or y2 <= y1:
+        return None
+
+    crop_prob = glyph_prob[y1:y2, x1:x2]
+    glyph_mask = crop_prob >= GLYPH_THRESHOLD
+    if np.count_nonzero(glyph_mask) < 8:
+        return None
+
+    if pil_image.mode != "RGB":
+        crop_pil = pil_image.crop((x1, y1, x2, y2)).convert("RGB")
+    else:
+        crop_pil = pil_image.crop((x1, y1, x2, y2))
+    crop_rgb = np.asarray(crop_pil)
+    if crop_rgb.shape[:2] != glyph_mask.shape:
+        return None
+
+    glyph_pixels = crop_rgb[glyph_mask]
+    glyph_pixels_u8 = glyph_pixels.reshape(-1, 1, 3).astype(np.uint8)
+    hsv = cv2.cvtColor(glyph_pixels_u8, cv2.COLOR_RGB2HSV).reshape(-1, 3)
+    sat = hsv[:, 1]
+
+    chromatic_mask = sat >= 30
+    if np.count_nonzero(chromatic_mask) / len(glyph_pixels) < min_share:
+        return None
+
+    chromatic_rgb = glyph_pixels[chromatic_mask]
+    median_rgb = np.median(chromatic_rgb, axis=0).astype(int)
+    return (int(median_rgb[0]), int(median_rgb[1]), int(median_rgb[2]))
+
+
+def _recover_missed_osb_text(
+    pil_image: Image.Image,
+    outside_text_results: list,
+    bubble_data: list,
+    glyph_prob: np.ndarray,
+    detector: OutsideTextDetector,
+    verbose: bool,
+    confidence: float,
+    rejected_results: list | None = None,
+) -> list:
+    """Find text regions missed by the primary detector using Hi-SAM glyph groups."""
+    if glyph_prob is None or detector is None:
+        return []
+
+    groups = group_glyphs(glyph_prob, pil_image.size)
+    if not groups:
+        return []
+
+    def _overlap(b1, b2) -> float:
+        w = min(b1[2], b2[2]) - max(b1[0], b2[0])
+        h = min(b1[3], b2[3]) - max(b1[1], b2[1])
+        if w <= 0 or h <= 0:
+            return 0.0
+        area = (b1[2] - b1[0]) * (b1[3] - b1[1])
+        return (w * h) / max(1, area)
+
+    known_boxes = []
+    if outside_text_results:
+        for res in outside_text_results:
+            bbox, _ = res
+            known_boxes.append(tuple(int(c) for c in bbox))
+
+    if bubble_data:
+        for b in bubble_data:
+            bbox = b.get("bbox") if isinstance(b, dict) else None
+            if bbox and len(bbox) == 4:
+                known_boxes.append(tuple(int(c) for c in bbox))
+
+    recovery_conf = _recovery_confidence(confidence)
+    recovered = []
+
+    for group in groups:
+        gbox = group.bounds
+        if any(_overlap(gbox, kbox) > 0.3 for kbox in known_boxes):
+            continue
+
+        near_res = detector.detect_text_near(pil_image, gbox, confidence=recovery_conf)
+        for res in near_res:
+            bbox, conf = res
+            if any(_overlap(bbox, kbox) > 0.3 for kbox in known_boxes):
+                continue
+            recovered.append((bbox, conf))
+            known_boxes.append(bbox)
+            log_message(
+                f"Recovered missed OSB region at {bbox} (conf={conf:.2f})",
+                verbose=verbose,
+            )
+
+    return recovered
 
 
 @dataclass
@@ -62,6 +532,8 @@ class OutsideTextWork:
     mime_type: str
     cv2_ext: str
     outside_text_data: List[Dict[str, Any]] = field(default_factory=list)
+    is_color_page: bool = False
+    glyph_map: Optional[PageGlyphMap] = None
 
 
 def _build_outside_text_data(
@@ -379,6 +851,44 @@ def prepare_outside_text_work(
 
         raw_outside_text_results = outside_text_results.copy()
 
+        glyph_map = PageGlyphMap.for_page(pil_image, config, verbose)
+        is_color = _is_color_page(pil_image)
+
+        if _recovers_missed_text(config):
+            log_message(
+                "Attempting to recover missed OSB text using Hi-SAM glyph groups...",
+                verbose=verbose,
+            )
+            try:
+                glyph_prob = glyph_map.get()
+                if glyph_prob is not None:
+                    recovered = _recover_missed_osb_text(
+                        pil_image=pil_image,
+                        outside_text_results=outside_text_results,
+                        bubble_data=bubble_data,
+                        glyph_prob=glyph_prob,
+                        detector=outside_detector,
+                        verbose=verbose,
+                        confidence=config.outside_text.osb_confidence,
+                    )
+                    if recovered:
+                        log_message(
+                            f"Recovered {len(recovered)} missed OSB text region(s)",
+                            verbose=verbose,
+                        )
+                        outside_text_results.extend(recovered)
+            except Exception as e:
+                log_message(
+                    f"Warning: Failed to recover missed OSB text: {e}",
+                    verbose=verbose,
+                )
+
+        if not outside_text_results:
+            log_message("No outside text regions found", verbose=verbose)
+            return None
+
+        raw_outside_text_results = outside_text_results.copy()
+
         # Apply OSB render expansion for shapes that tend to render too small.
         narrow_expansion_mult = getattr(
             config.outside_text, "osb_render_expansion_narrow_multiplier", 1.0
@@ -579,39 +1089,72 @@ def prepare_outside_text_work(
             x1, y1, x2, y2 = [int(c) for c in bbox_coords]
             bbox_tuple = (x1, y1, x2, y2)
 
-            bbox_area_img = pil_image.crop((x1, y1, x2, y2)).convert("RGB")
-            bbox_array = np.array(bbox_area_img)
-            pixels = bbox_array.reshape(-1, 3)
+            detected_hue = None
+            if is_color:
+                try:
+                    glyph_prob = glyph_map.get()
+                    if glyph_prob is not None:
+                        detected_hue = _glyph_hue(
+                            pil_image,
+                            bbox_tuple,
+                            glyph_prob,
+                            min_share=getattr(
+                                config.outside_text, "osb_glyph_hue_min_share", 0.6
+                            ),
+                        )
+                except Exception as e:
+                    log_message(
+                        f"Warning: Failed to extract glyph hue: {e}",
+                        verbose=verbose,
+                    )
 
-            # Use K-Means to find 2 dominant colors
-            kmeans = KMeans(n_clusters=2, random_state=42, n_init=10)
-            kmeans.fit(pixels)
+            if detected_hue is not None:
+                hue_lum = (
+                    0.299 * detected_hue[0]
+                    + 0.587 * detected_hue[1]
+                    + 0.114 * detected_hue[2]
+                )
+                is_dark_text = hue_lum < 128
+                original_text_colors[bbox_tuple] = is_dark_text
+                log_message(
+                    f"OSB bbox {bbox_tuple}: Detected chromatic glyph hue {detected_hue} "
+                    f"({'Dark' if is_dark_text else 'Light'}, luminance={hue_lum:.1f})",
+                    verbose=verbose,
+                )
+            else:
+                bbox_area_img = pil_image.crop((x1, y1, x2, y2)).convert("RGB")
+                bbox_array = np.array(bbox_area_img)
+                pixels = bbox_array.reshape(-1, 3)
 
-            labels = kmeans.labels_
-            centers = kmeans.cluster_centers_
+                # Use K-Means to find 2 dominant colors
+                kmeans = KMeans(n_clusters=2, random_state=42, n_init=10)
+                kmeans.fit(pixels)
 
-            unique, counts = np.unique(labels, return_counts=True)
-            dominant_cluster_idx = unique[np.argmax(counts)]
+                labels = kmeans.labels_
+                centers = kmeans.cluster_centers_
 
-            # Dominant cluster is usually the background (text pixels are sparse)
-            bg_color_rgb = centers[dominant_cluster_idx]
-            # Use proper luminance calculation (ITU-R BT.601)
-            bg_brightness = (
-                0.299 * bg_color_rgb[0]
-                + 0.587 * bg_color_rgb[1]
-                + 0.114 * bg_color_rgb[2]
-            )
-            is_dark_text = (
-                bg_brightness < 128
-            )  # passed downstream; renderer inverts for text color
-            original_text_colors[bbox_tuple] = is_dark_text
+                unique, counts = np.unique(labels, return_counts=True)
+                dominant_cluster_idx = unique[np.argmax(counts)]
 
-            log_message(
-                f"OSB bbox {bbox_tuple}: "
-                f"{'Dark' if is_dark_text else 'Light'} background detected "
-                f"(luminance={bg_brightness:.1f})",
-                verbose=verbose,
-            )
+                # Dominant cluster is usually the background (text pixels are sparse)
+                bg_color_rgb = centers[dominant_cluster_idx]
+                # Use proper luminance calculation (ITU-R BT.601)
+                bg_brightness = (
+                    0.299 * bg_color_rgb[0]
+                    + 0.587 * bg_color_rgb[1]
+                    + 0.114 * bg_color_rgb[2]
+                )
+                is_dark_text = (
+                    bg_brightness < 128
+                )  # passed downstream; renderer inverts for text color
+                original_text_colors[bbox_tuple] = is_dark_text
+
+                log_message(
+                    f"OSB bbox {bbox_tuple}: "
+                    f"{'Dark' if is_dark_text else 'Light'} background detected "
+                    f"(luminance={bg_brightness:.1f})",
+                    verbose=verbose,
+                )
 
         mask_groups, _ = outside_detector.get_text_masks(
             str(image_path),
@@ -653,6 +1196,8 @@ def prepare_outside_text_work(
             mime_type=mime_type,
             cv2_ext=cv2_ext,
             outside_text_data=outside_text_data,
+            is_color_page=is_color,
+            glyph_map=glyph_map,
         )
 
     except Exception as e:
@@ -826,6 +1371,47 @@ def slice_large_flux_candidate(
             sub_i += 1
 
     return sub_candidates if sub_candidates else [candidate]
+
+
+def _maybe_composite_glyphs(
+    before_img: Image.Image,
+    after_img: Image.Image,
+    box_mask: np.ndarray,
+    work: OutsideTextWork,
+) -> Image.Image:
+    """If flux_preserve_art is enabled and Hi-SAM glyph map is available, composite after onto before
+    only at dilated glyph positions to preserve surrounding artwork.
+    """
+    if not getattr(work.config.outside_text, "flux_preserve_art", True):
+        return after_img
+    if work.config.outside_text.inpainting_method in ("lama_manga", "opencv", "none"):
+        return after_img
+    if getattr(work, "glyph_map", None) is None:
+        return after_img
+
+    try:
+        glyph_prob = work.glyph_map.get()
+        if glyph_prob is None:
+            return after_img
+
+        radius = glyph_dilation_radius(before_img.size)
+        before_arr = np.asarray(before_img.convert("RGB"))
+        after_arr = np.asarray(after_img.convert("RGB"))
+
+        comp_arr = composite_glyphs(
+            before=before_arr,
+            after=after_arr,
+            box_mask=box_mask,
+            glyph_prob=glyph_prob,
+            radius=radius,
+        )
+        return Image.fromarray(comp_arr)
+    except Exception as e:
+        log_message(
+            f"Warning: composite_glyphs failed ({e}), keeping full inpaint",
+            verbose=getattr(work, "verbose", False),
+        )
+        return after_img
 
 
 def finish_outside_text_work(
@@ -1032,92 +1618,18 @@ def finish_outside_text_work(
                 pending_flux_candidates = []
 
                 def apply_candidate_simple_fill(candidate, color_to_use):
-                    new_img = current_image.copy()
-                    candidate_group = candidate["group"]
-                    candidate_mask = candidate["mask"]
-                    candidate_original_bbox = candidate["original_bbox_dict"]
-                    c_ox0, c_oy0, c_ox1, c_oy1 = candidate["original_bounds"]
-
-                    mask_indices = candidate_group.get("mask_indices", [])
-                    if mask_indices and outside_text_results:
-                        p_x0 = max(
-                            0,
-                            int(
-                                min(
-                                    [
-                                        outside_text_results[idx][0][0]
-                                        for idx in mask_indices
-                                    ]
-                                )
-                            ),
-                        )
-                        p_y0 = max(
-                            0,
-                            int(
-                                min(
-                                    [
-                                        outside_text_results[idx][0][1]
-                                        for idx in mask_indices
-                                    ]
-                                )
-                            ),
-                        )
-                        p_x1 = min(
-                            img_w,
-                            int(
-                                max(
-                                    [
-                                        outside_text_results[idx][0][2]
-                                        for idx in mask_indices
-                                    ]
-                                )
-                            ),
-                        )
-                        p_y1 = min(
-                            img_h,
-                            int(
-                                max(
-                                    [
-                                        outside_text_results[idx][0][3]
-                                        for idx in mask_indices
-                                    ]
-                                )
-                            ),
-                        )
-                    elif (
-                        candidate_original_bbox
-                        and c_ox1 is not None
-                        and c_ox0 is not None
-                        and c_oy1 is not None
-                        and c_oy0 is not None
-                    ):
-                        p_x0, p_y0, p_x1, p_y1 = c_ox0, c_oy0, c_ox1, c_oy1
-                    else:
-                        mask_pil = Image.fromarray(
-                            (candidate_mask * 255).astype(np.uint8), mode="L"
-                        )
-                        patch = Image.new("RGB", new_img.size, color_to_use)
-                        new_img.paste(patch, (0, 0), mask=mask_pil)
-                        return new_img
-
-                    if p_x1 > p_x0 and p_y1 > p_y0:
-                        rect_mask = np.zeros((img_h, img_w), dtype=bool)
-                        rect_mask[p_y0:p_y1, p_x0:p_x1] = True
-                        rect_mask = np.logical_and(
-                            rect_mask, np.logical_not(total_bubble_mask)
-                        )
-
-                        region_mask = rect_mask[p_y0:p_y1, p_x0:p_x1]
-                        if np.any(region_mask):
-                            mask_pil = Image.fromarray(
-                                (region_mask * 255).astype(np.uint8), mode="L"
-                            )
-                            patch = Image.new(
-                                "RGB", (p_x1 - p_x0, p_y1 - p_y0), color_to_use
-                            )
-                            new_img.paste(patch, (p_x0, p_y0), mask=mask_pil)
-
-                    return new_img
+                    glyph_prob = (
+                        work.glyph_map.get()
+                        if getattr(work, "glyph_map", None) is not None
+                        else None
+                    )
+                    return apply_koharu_safe_fill(
+                        image=current_image,
+                        fill_color=color_to_use,
+                        combined_mask=candidate["mask"],
+                        total_bubble_mask=total_bubble_mask,
+                        glyph_prob=glyph_prob,
+                    )
 
                 def flush_pending_flux_candidates():
                     nonlocal current_image, flux_inpaints, cv2_inpaints
@@ -1156,6 +1668,12 @@ def finish_outside_text_work(
                                         raise RuntimeError(
                                             "Flux returned original image (no inpaint)"
                                         )
+                                    result_image = _maybe_composite_glyphs(
+                                        image_for_job,
+                                        result_image,
+                                        candidate["mask"],
+                                        work,
+                                    )
                                     return {
                                         "candidate": candidate,
                                         "image": result_image,
@@ -1344,6 +1862,10 @@ def finish_outside_text_work(
                                 if lx1 > lx0 and ly1 > ly0:
                                     local_mask[ly0:ly1, lx0:lx1] = False
 
+                                if total_bubble_mask is not None:
+                                    bubble_slice = total_bubble_mask[sy1:sy2, sx1:sx2]
+                                    local_mask[bubble_slice] = False
+
                                 border_pixels = None
                                 min_border_pixels = 20
                                 if np.count_nonzero(local_mask) >= min_border_pixels:
@@ -1354,76 +1876,6 @@ def finish_outside_text_work(
                                     border_pixels = crop_np[local_mask]
 
                                 if border_pixels is not None and border_pixels.size > 0:
-                                    # Calculate text color using LAB contrast thresholding
-                                    bg_rgb = np.median(border_pixels, axis=0).astype(
-                                        np.uint8
-                                    )
-                                    bg_lab = cv2.cvtColor(
-                                        np.uint8([[bg_rgb]]), cv2.COLOR_RGB2LAB
-                                    )[0][0]
-
-                                    crop_rgb = np.array(
-                                        pil_image.crop((rx0, ry0, rx1, ry1)).convert(
-                                            "RGB"
-                                        )
-                                    )
-                                    crop_lab = cv2.cvtColor(
-                                        crop_rgb, cv2.COLOR_RGB2LAB
-                                    ).astype(np.float32)
-                                    dist_map = np.linalg.norm(
-                                        crop_lab - bg_lab.astype(np.float32), axis=2
-                                    )
-
-                                    robust_max_dist = np.percentile(dist_map, 95)
-                                    CONTRAST_THRESHOLD = max(30, robust_max_dist * 0.6)
-                                    contrast_mask = (
-                                        dist_map > CONTRAST_THRESHOLD
-                                    ).astype(np.uint8) * 255
-
-                                    kernel_3 = np.ones((3, 3), np.uint8)
-                                    contrast_mask = cv2.morphologyEx(
-                                        contrast_mask, cv2.MORPH_CLOSE, kernel_3
-                                    )
-                                    contrast_mask = cv2.erode(
-                                        contrast_mask,
-                                        np.ones((2, 2), np.uint8),
-                                        iterations=1,
-                                    )
-
-                                    contours, _ = cv2.findContours(
-                                        contrast_mask,
-                                        cv2.RETR_EXTERNAL,
-                                        cv2.CHAIN_APPROX_SIMPLE,
-                                    )
-                                    clean_mask = np.zeros_like(contrast_mask)
-                                    MIN_COMPONENT_AREA = 4
-                                    for cnt in contours:
-                                        if cv2.contourArea(cnt) >= MIN_COMPONENT_AREA:
-                                            cv2.drawContours(
-                                                clean_mask, [cnt], -1, 255, cv2.FILLED
-                                            )
-
-                                    text_pixels_rgb = crop_rgb[clean_mask == 255]
-                                    if len(text_pixels_rgb) >= 10:
-                                        text_color_rgb = tuple(
-                                            np.median(text_pixels_rgb, axis=0).astype(
-                                                int
-                                            )
-                                        )
-                                        hsv = cv2.cvtColor(
-                                            np.uint8([[text_color_rgb]]),
-                                            cv2.COLOR_RGB2HSV,
-                                        )[0][0]
-                                        if hsv[1] < 25:
-                                            text_color_rgb = (
-                                                (0, 0, 0)
-                                                if hsv[2] < 128
-                                                else (255, 255, 255)
-                                            )
-                                        extracted_text_colors[composite_clip_bbox] = (
-                                            text_color_rgb
-                                        )
-
                                     bg_rgb_med = np.median(
                                         border_pixels, axis=0
                                     ).astype(int)
@@ -1459,6 +1911,29 @@ def finish_outside_text_work(
 
                                     if is_border_solid or fallback_fill_color is None:
                                         fallback_fill_color = detected_color
+
+                                    ref_bg_rgb = np.array(
+                                        detected_color
+                                        if is_border_solid
+                                        else (
+                                            fallback_fill_color
+                                            if fallback_fill_color is not None
+                                            else (0, 0, 0)
+                                        ),
+                                        dtype=np.uint8,
+                                    )
+                                    crop_rgb = np.array(
+                                        pil_image.crop((rx0, ry0, rx1, ry1)).convert(
+                                            "RGB"
+                                        )
+                                    )
+                                    extracted_text_colors[composite_clip_bbox] = (
+                                        detect_component_text_color(
+                                            crop_rgb=crop_rgb,
+                                            ref_bg_rgb=ref_bg_rgb,
+                                            fallback_fill_color=fallback_fill_color,
+                                        )
+                                    )
 
                                     force_fill = inpainting_method == "opencv"
 
@@ -1540,6 +2015,10 @@ def finish_outside_text_work(
                                             if ix2 > ix1 and iy2 > iy1:
                                                 elocal_mask[iy1:iy2, ix1:ix2] = False
 
+                                            if total_bubble_mask is not None:
+                                                ebubble_slice = total_bubble_mask[ex_sy1:ex_sy2, ex_sx1:ex_sx2]
+                                                elocal_mask[ebubble_slice] = False
+
                                             eborder_pixels = ecrop_np[elocal_mask]
                                             if eborder_pixels.size > 0:
                                                 ebg_rgb_med = np.median(
@@ -1612,155 +2091,54 @@ def finish_outside_text_work(
                                             )
 
                     def apply_simple_fill(color_to_use):
-                        new_img = current_image.copy()
-
-                        mask_indices = group.get("mask_indices", [])
-                        if mask_indices and raw_outside_text_results:
-                            p_x0 = max(
-                                0,
-                                int(
-                                    min(
-                                        [
-                                            raw_outside_text_results[idx][0][0]
-                                            for idx in mask_indices
-                                        ]
-                                    )
-                                ),
-                            )
-                            p_y0 = max(
-                                0,
-                                int(
-                                    min(
-                                        [
-                                            raw_outside_text_results[idx][0][1]
-                                            for idx in mask_indices
-                                        ]
-                                    )
-                                ),
-                            )
-                            p_x1 = min(
-                                img_w,
-                                int(
-                                    max(
-                                        [
-                                            raw_outside_text_results[idx][0][2]
-                                            for idx in mask_indices
-                                        ]
-                                    )
-                                ),
-                            )
-                            p_y1 = min(
-                                img_h,
-                                int(
-                                    max(
-                                        [
-                                            raw_outside_text_results[idx][0][3]
-                                            for idx in mask_indices
-                                        ]
-                                    )
-                                ),
-                            )
-                        elif (
-                            original_bbox_dict
-                            and ox1 is not None
-                            and ox0 is not None
-                            and oy1 is not None
-                            and oy0 is not None
-                        ):
-                            p_x0, p_y0, p_x1, p_y1 = ox0, oy0, ox1, oy1
-                        elif original_bbox_dict:
-                            p_x0, p_y0, p_x1, p_y1 = ox, oy, ox + ow, oy + oh
-                        else:
-                            # Full mask fill fallback
-                            mask_pil = Image.fromarray(
-                                (combined_mask * 255).astype(np.uint8), mode="L"
-                            )
-                            patch = Image.new("RGB", new_img.size, color_to_use)
-                            new_img.paste(patch, (0, 0), mask=mask_pil)
-                            return new_img
-
-                        if p_x1 > p_x0 and p_y1 > p_y0:
-                            box_w = p_x1 - p_x0
-                            box_h = p_y1 - p_y0
-                            char_dim = min(box_w, box_h)
-                            # Dynamic padding: scale with character height/width, not fixed
-                            target_pad = max(2, min(12, int(round(char_dim * 0.06))))
-
-                            # Obstacle-aware probe: avoid expanding into dark panel borders or line art
-                            img_arr = np.array(current_image.convert("L"))
-                            is_light_bg = (sum(color_to_use) / 3.0) > 128.0
-
-                            def is_obstacle(val):
-                                return (val < 70) if is_light_bg else (val > 185)
-
-                            pad_top = 0
-                            for step in range(1, target_pad + 1):
-                                test_y = p_y0 - step
-                                if test_y < 0:
-                                    break
-                                row_slice = img_arr[test_y, p_x0:p_x1]
-                                if np.any(is_obstacle(row_slice)):
-                                    break
-                                pad_top = step
-
-                            pad_bottom = 0
-                            for step in range(1, target_pad + 1):
-                                test_y = p_y1 + step - 1
-                                if test_y >= img_h:
-                                    break
-                                row_slice = img_arr[test_y, p_x0:p_x1]
-                                if np.any(is_obstacle(row_slice)):
-                                    break
-                                pad_bottom = step
-
-                            pad_left = 0
-                            for step in range(1, target_pad + 1):
-                                test_x = p_x0 - step
-                                if test_x < 0:
-                                    break
-                                col_slice = img_arr[p_y0 - pad_top : p_y1 + pad_bottom, test_x]
-                                if np.any(is_obstacle(col_slice)):
-                                    break
-                                pad_left = step
-
-                            pad_right = 0
-                            for step in range(1, target_pad + 1):
-                                test_x = p_x1 + step - 1
-                                if test_x >= img_w:
-                                    break
-                                col_slice = img_arr[p_y0 - pad_top : p_y1 + pad_bottom, test_x]
-                                if np.any(is_obstacle(col_slice)):
-                                    break
-                                pad_right = step
-
-                            fill_x0 = max(0, p_x0 - pad_left)
-                            fill_y0 = max(0, p_y0 - pad_top)
-                            fill_x1 = min(img_w, p_x1 + pad_right)
-                            fill_y1 = min(img_h, p_y1 + pad_bottom)
-
-                            rect_mask = np.zeros((img_h, img_w), dtype=bool)
-                            rect_mask[fill_y0:fill_y1, fill_x0:fill_x1] = True
-                            rect_mask = np.logical_and(
-                                rect_mask, np.logical_not(total_bubble_mask)
-                            )
-
-                            region_mask = rect_mask[fill_y0:fill_y1, fill_x0:fill_x1]
-                            if np.any(region_mask):
-                                mask_pil = Image.fromarray(
-                                    (region_mask * 255).astype(np.uint8), mode="L"
-                                )
-                                patch = Image.new(
-                                    "RGB", (fill_x1 - fill_x0, fill_y1 - fill_y0), color_to_use
-                                )
-                                new_img.paste(patch, (fill_x0, fill_y0), mask=mask_pil)
-
-                        return new_img
+                        glyph_prob = (
+                            work.glyph_map.get()
+                            if getattr(work, "glyph_map", None) is not None
+                            else None
+                        )
+                        return apply_koharu_safe_fill(
+                            image=current_image,
+                            fill_color=color_to_use,
+                            combined_mask=combined_mask,
+                            total_bubble_mask=total_bubble_mask,
+                            glyph_prob=glyph_prob,
+                        )
 
                     if fill_color is not None:
                         flush_pending_flux_candidates()
-                        current_image = apply_simple_fill(fill_color)
-                        cv2_inpaints += 1
-                        continue
+                        glyph_prob = (
+                            work.glyph_map.get()
+                            if getattr(work, "glyph_map", None) is not None
+                            else None
+                        )
+                        current_image, unreached_mask = split_and_fill_koharu_osb(
+                            image=current_image,
+                            fill_color=fill_color,
+                            combined_mask=combined_mask,
+                            total_bubble_mask=total_bubble_mask,
+                            glyph_prob=glyph_prob,
+                        )
+                        if not np.any(unreached_mask):
+                            cv2_inpaints += 1
+                            continue
+                        # Piece touched art/bubble border: hand off remaining strokes to AI inpainter
+                        # when available, or finish cleanly with Telea in OpenCV/none fallback
+                        if inpainter is not None and inpainting_method not in ("opencv", "none"):
+                            combined_mask = unreached_mask
+                        else:
+                            arr_bgr = cv2.cvtColor(np.array(current_image), cv2.COLOR_RGB2BGR)
+                            inpainted_bgr = cv2.inpaint(
+                                arr_bgr,
+                                (unreached_mask.astype(np.uint8) * 255),
+                                inpaintRadius=3,
+                                flags=cv2.INPAINT_TELEA,
+                            )
+                            current_image = Image.fromarray(
+                                cv2.cvtColor(inpainted_bgr, cv2.COLOR_BGR2RGB),
+                                mode="RGB",
+                            )
+                            cv2_inpaints += 1
+                            continue
 
                     if inpainting_method == "none":
                         if composite_clip_bbox:
@@ -1875,6 +2253,13 @@ def finish_outside_text_work(
                                 flux_failed = True
                                 flux_fail_reason = (
                                     "Flux returned original image (no inpaint)"
+                                )
+                            else:
+                                inpainted_image = _maybe_composite_glyphs(
+                                    current_image,
+                                    inpainted_image,
+                                    combined_mask,
+                                    work,
                                 )
                         except Exception as e:
                             flux_failed = True
@@ -2002,6 +2387,12 @@ def finish_outside_text_work(
                                     raise RuntimeError(
                                         "Flux returned original image (no inpaint)"
                                     )
+                                res_img = _maybe_composite_glyphs(
+                                    base_image,
+                                    res_img,
+                                    c_mask,
+                                    work,
+                                )
                                 return c_idx, cluster, c_mask, res_img, None
                             except Exception as e:
                                 return c_idx, cluster, c_mask, None, e

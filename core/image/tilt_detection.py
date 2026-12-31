@@ -99,7 +99,9 @@ def _filter_ink_components(mask: np.ndarray, from_text_model: bool) -> _Ink | No
     """Drop noise, speed lines and (for heuristic masks) background-like components.
 
     Returns None when too little ink is left to estimate an angle."""
-    h, w = mask.shape
+    if mask.ndim == 3:
+        mask = mask.squeeze(-1) if mask.shape[2] == 1 else cv2.cvtColor(mask, cv2.COLOR_BGR2GRAY)
+    h, w = mask.shape[:2]
     num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(
         mask, connectivity=8
     )

@@ -18,7 +18,7 @@ SAM_MASK_THRESHOLD = 0.5  # SAM2 mask binarization threshold
 IOA_OVERLAP_THRESHOLD = 0.5  # IoA threshold for general overlap detection between boxes
 IOU_DUPLICATE_THRESHOLD = 0.7  # IoU threshold for duplicate primary detection
 OSB_TEXT_MATCH_IOA_THRESHOLD = (
-    0.2  # Minimum text-box overlap ratio for bubble assignment
+    0.70  # Minimum text-box overlap ratio for bubble assignment
 )
 AMBIGUOUS_TEXT_MATCH_RATIO = (
     0.85  # Skip nudge boxes that match sibling bubbles nearly equally
@@ -104,8 +104,9 @@ def _text_box_meaningfully_matches_box(t_box, b_box) -> bool:
     text_center_x = (t_box[0] + t_box[2]) / 2.0
     text_center_y = (t_box[1] + t_box[3]) / 2.0
     text_ioa = intersection / text_area
-    return text_ioa >= OSB_TEXT_MATCH_IOA_THRESHOLD or _point_in_box(
-        text_center_x, text_center_y, b_box
+    center_inside = _point_in_box(text_center_x, text_center_y, b_box)
+    return (center_inside and text_ioa >= OSB_TEXT_MATCH_IOA_THRESHOLD) or (
+        text_ioa >= 0.85
     )
 
 
@@ -189,12 +190,18 @@ def _expand_boxes_with_osb_text(
                 continue
 
             b = pb_np[best_idx]
-            pb_np[best_idx] = [
-                min(b[0], t_box[0]),
-                min(b[1], t_box[1]),
-                max(b[2], t_box[2]),
-                max(b[3], t_box[3]),
-            ]
+            bw = b[2] - b[0]
+            bh = b[3] - b[1]
+            new_x0 = min(b[0], t_box[0])
+            new_y0 = min(b[1], t_box[1])
+            new_x1 = max(b[2], t_box[2])
+            new_y1 = max(b[3], t_box[3])
+
+            # Reject runaway expansion into external SFX or adjacent art
+            if (new_x1 - new_x0) > 1.35 * bw or (new_y1 - new_y0) > 1.35 * bh:
+                continue
+
+            pb_np[best_idx] = [new_x0, new_y0, new_x1, new_y1]
 
         return torch.tensor(
             pb_np, device=primary_boxes.device, dtype=primary_boxes.dtype
@@ -403,11 +410,31 @@ def _categorize_detections(primary_boxes, secondary_boxes, ioa_threshold=IOA_THR
     return conjoined_indices, primary_simple_indices
 
 
+def _is_dark_box_core(image_gray, box) -> bool | None:
+    if image_gray is None:
+        return None
+    img_h, img_w = image_gray.shape[:2]
+    x1, y1, x2, y2 = [int(round(v)) for v in box]
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(img_w, x2), min(img_h, y2)
+    if x2 <= x1 or y2 <= y1:
+        return None
+    bw, bh = x2 - x1, y2 - y1
+    mx, my = max(0, int(bw * 0.2)), max(0, int(bh * 0.2))
+    cx1, cy1 = x1 + mx, y1 + my
+    cx2, cy2 = max(cx1 + 1, x2 - mx), max(cy1 + 1, y2 - my)
+    core = image_gray[cy1:cy2, cx1:cx2]
+    if core.size == 0:
+        return None
+    return float(np.median(core)) < 128.0
+
+
 def _detect_overlapping_primaries(
     primary_boxes,
     simple_indices,
     ioa_threshold=SYNTHETIC_CONJOINED_IOA_THRESHOLD,
     verbose=False,
+    image_cv=None,
 ):
     """Detect primary boxes that significantly overlap each other, indicating
     the primary YOLO model split a conjoined bubble into per-section bboxes.
@@ -434,11 +461,25 @@ def _detect_overlapping_primaries(
         if rx != ry:
             parent_map[ry] = rx
 
+    image_gray = (
+        cv2.cvtColor(image_cv, cv2.COLOR_BGR2GRAY)
+        if image_cv is not None and image_cv.ndim == 3
+        else image_cv
+    )
+    box_dark_map = {
+        idx: _is_dark_box_core(image_gray, primary_boxes[idx].tolist())
+        for idx in simple_indices
+    }
+
     has_overlap = False
     for a_pos in range(len(simple_indices)):
         for b_pos in range(a_pos + 1, len(simple_indices)):
             idx_a = simple_indices[a_pos]
             idx_b = simple_indices[b_pos]
+            dark_a = box_dark_map.get(idx_a)
+            dark_b = box_dark_map.get(idx_b)
+            if dark_a is not None and dark_b is not None and dark_a != dark_b:
+                continue
             box_a = primary_boxes[idx_a].tolist()
             box_b = primary_boxes[idx_b].tolist()
 
@@ -1690,7 +1731,7 @@ def detect_speech_bubbles(
     synthetic_conjoined_groups: list[dict] = []
     if len(simple_indices) > 1:
         synth_groups, simple_indices = _detect_overlapping_primaries(
-            grouping_primary_boxes, simple_indices, verbose=verbose
+            grouping_primary_boxes, simple_indices, verbose=verbose, image_cv=image_cv
         )
         for member_indices in synth_groups:
             member_stack = grouping_primary_boxes[member_indices]

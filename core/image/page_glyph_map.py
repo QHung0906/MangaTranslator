@@ -47,7 +47,7 @@ class PageGlyphMap:
         return cls(
             image,
             verbose=verbose,
-            upscale_boxes=config.outside_text.inpainting_method == "lama_manga",
+            upscale_boxes=False,
             enabled=config.cleaning.text_segmentation,
         )
 

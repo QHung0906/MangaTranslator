@@ -1,3 +1,4 @@
+import contextlib
 import os
 import shutil
 import threading
@@ -48,8 +49,14 @@ class ModelType(Enum):
     FLUX_KONTEXT_SDNQ_PIPELINE = "flux_kontext_sdnq_pipeline"
     FLUX_KLEIN_9B_PIPELINE = "flux_klein_9b_pipeline"
     FLUX_KLEIN_4B_PIPELINE = "flux_klein_4b_pipeline"
+    FLUX3_KLEIN_SDNQ_PIPELINE = "flux3_klein_sdnq_pipeline"
+    QWEN_IMAGE_21_SDNQ_PIPELINE = "qwen_image_21_sdnq_pipeline"
+    LAMA_MANGA = "lama_manga"
+    TEXT_SAM = "text_sam"
     SDCPP_SERVER = "sdcpp_server"
     FLUX_KLEIN_SDCPP_VAE = "flux_klein_sdcpp_vae"
+    FLUX2_SDCPP_VAE = "flux2_sdcpp_vae"
+    QWEN_IMAGE_21_SDCPP_VAE = "qwen_image_21_sdcpp_vae"
     FLUX_KONTEXT_SDCPP_CLIP_L = "flux_kontext_sdcpp_clip_l"
     FLUX_KONTEXT_SDCPP_VAE = "flux_kontext_sdcpp_vae"
 
@@ -85,6 +92,7 @@ class ModelManager:
 
             # Flux-specific configuration
             self.flux_cache_dir = Path("./models/flux")
+            self.use_hf_cache = False
             self.hf_token = None
             self.flux_hf_token = None
             self.flux_residual_diff_threshold = 0.15
@@ -94,6 +102,7 @@ class ModelManager:
 
             # Serializes Flux pipeline inference across threads (CPU offload is not thread-safe)
             self.flux_inference_lock = threading.Lock()
+            self._text_sam_parked = False
 
             self._initialized = True
             log_message(
@@ -135,7 +144,15 @@ class ModelManager:
             ModelType.SDCPP_SERVER: (
                 model_dir / "sdcpp" / SDCppServerManager.RELEASE_TAG
             ),
+            ModelType.LAMA_MANGA: (model_dir / "lama" / "lama-manga.safetensors"),
+            ModelType.TEXT_SAM: (
+                model_dir / "detection" / "text_sam" / "koharu-text-sam-ts-l.safetensors"
+            ),
             ModelType.FLUX_KLEIN_SDCPP_VAE: (flux_sdcpp_dir / "flux2-vae.safetensors"),
+            ModelType.FLUX2_SDCPP_VAE: (flux_sdcpp_dir / "flux2-vae.safetensors"),
+            ModelType.QWEN_IMAGE_21_SDCPP_VAE: (
+                flux_sdcpp_dir / "qwen_image_2.1_vae_bf16.safetensors"
+            ),
             ModelType.FLUX_KONTEXT_SDCPP_CLIP_L: (
                 flux_kontext_sdcpp_dir / "clip_l.safetensors"
             ),
@@ -227,6 +244,10 @@ class ModelManager:
         repos[ModelType.PADDLE_OCR_VL] = {
             "repo_id": "PaddlePaddle/PaddleOCR-VL-1.6",
         }
+        repos[ModelType.TEXT_SAM] = {
+            "repo_id": "mayocream/koharu-text-sam-ts-l",
+            "filename": "model.safetensors",
+        }
         # Flux.1 Kontext SDNQ (cross-platform, no token required)
         repos[ModelType.FLUX_KONTEXT_SDNQ_PIPELINE] = {
             "repo_id": "Disty0/FLUX.1-Kontext-dev-SDNQ-uint4-svd-r32",
@@ -237,6 +258,16 @@ class ModelManager:
         }
         repos[ModelType.FLUX_KLEIN_4B_PIPELINE] = {
             "repo_id": "Disty0/FLUX.2-klein-4B-SDNQ-4bit-dynamic",
+        }
+        repos[ModelType.FLUX3_KLEIN_SDNQ_PIPELINE] = {
+            "repo_id": "Disty0/flux-3-image-klein-SDNQ-uint4-svd-r32",
+        }
+        repos[ModelType.QWEN_IMAGE_21_SDNQ_PIPELINE] = {
+            "repo_id": "Disty0/Qwen-Image-2.1-Turbo-SDNQ-uint4-svd-r32",
+        }
+        repos[ModelType.LAMA_MANGA] = {
+            "repo_id": "mayocream/LaMa-Manga",
+            "filename": "lama-manga.safetensors",
         }
         repos[ModelType.FLUX_KLEIN_SDCPP_VAE] = {
             "repo_id": "Comfy-Org/flux2-dev",
@@ -317,6 +348,43 @@ class ModelManager:
                 )
             except OSError:
                 pass
+
+    def _ensure_hf_file(
+        self,
+        repo_id: str,
+        filename: str,
+        target: Path,
+        token: str | None = None,
+        verbose: bool = False,
+    ) -> Path:
+        """Download file from Hugging Face if it doesn't exist."""
+        if target.exists():
+            self._remove_empty_child_dirs(target.parent, verbose=verbose)
+            return target
+        target.parent.mkdir(parents=True, exist_ok=True)
+        log_message(
+            f"Downloading {target.name} from Hugging Face ({repo_id})...",
+            always_print=True,
+        )
+        self._enable_hf_xet_high_performance()
+        effective_token = token or self.hf_token or os.environ.get("HF_TOKEN")
+        downloaded = hf_hub_download(
+            repo_id=repo_id,
+            filename=filename,
+            local_dir=str(target.parent),
+            token=effective_token,
+        )
+        downloaded_path = Path(downloaded)
+        if downloaded_path != target:
+            try:
+                downloaded_path.replace(target)
+            except Exception:
+                shutil.copyfile(downloaded_path, target)
+                with contextlib.suppress(Exception):
+                    downloaded_path.unlink()
+            self._remove_empty_child_dirs(target.parent, verbose=verbose)
+        log_message(f"Downloaded {target.name} successfully.", always_print=True)
+        return target
 
     def _flux_sdcpp_quant_asset(
         self, model_key: str, asset_key: str, quant: str
@@ -1499,6 +1567,169 @@ class ModelManager:
 
         if models_unloaded:
             log_message("Flux.2 Klein models unloaded.", verbose=verbose)
+
+    def load_text_sam(self, verbose: bool = False):
+        """Load Koharu's manga-tuned SAM-TS-L, which segments text pixels on a page."""
+        with self._lock:
+            if self.is_loaded(ModelType.TEXT_SAM):
+                self._text_sam_parked = False
+                return self.models[ModelType.TEXT_SAM].to(self.device)
+
+            log_message("Loading SAM-TS-L text segmentation model...", verbose=verbose)
+            from safetensors.torch import load_file
+            from core.ml.hi_sam import build_text_sam_ts_l, to_inference_device
+
+            hf_info = self.model_hf_repos[ModelType.TEXT_SAM]
+            path = self._ensure_hf_file(
+                hf_info["repo_id"],
+                hf_info["filename"],
+                self.model_paths[ModelType.TEXT_SAM],
+                verbose=verbose,
+            )
+            model = build_text_sam_ts_l()
+            model.load_state_dict(load_file(str(path)), strict=True)
+            model = to_inference_device(model, self.device).eval()
+            self.models[ModelType.TEXT_SAM] = model
+            self._text_sam_parked = False
+            log_message("SAM-TS-L text segmentation model loaded.", verbose=verbose)
+            return model
+
+    def park_text_sam(self, verbose: bool = False):
+        """Free the SAM-TS-L text model's VRAM for a diffusion inpainter, keeping it in
+        RAM (~0.7 GB) for the next page; a no-op once parked.
+        """
+        if self.device.type == "cpu":
+            if self.is_loaded(ModelType.TEXT_SAM):
+                self.unload_model(ModelType.TEXT_SAM, force_gc=True, verbose=verbose)
+            return
+        with self._lock:
+            if not self.is_loaded(ModelType.TEXT_SAM) or self._text_sam_parked:
+                return
+            self.models[ModelType.TEXT_SAM].to("cpu")
+            self._text_sam_parked = True
+            empty_cache(self.device)
+        log_message("SAM-TS-L text segmentation model moved to RAM.", verbose=verbose)
+
+    def unload_text_sam(self, verbose: bool = False):
+        """Unload the SAM-TS-L text segmentation model."""
+        if self.is_loaded(ModelType.TEXT_SAM):
+            self.unload_model(ModelType.TEXT_SAM, force_gc=True, verbose=verbose)
+            self._text_sam_parked = False
+            log_message("SAM-TS-L text segmentation model unloaded.", verbose=verbose)
+
+    def load_lama_manga(self, verbose: bool = False):
+        """Load the manga-finetuned Big-LaMa inpainting model through spandrel."""
+        with self._lock:
+            if self.is_loaded(ModelType.LAMA_MANGA):
+                return self.models[ModelType.LAMA_MANGA]
+
+            log_message("Loading LaMa manga inpainting model...", verbose=verbose)
+            from safetensors.torch import load_file
+            from spandrel import ModelLoader
+
+            hf_info = self.model_hf_repos[ModelType.LAMA_MANGA]
+            path = self._ensure_hf_file(
+                hf_info["repo_id"],
+                hf_info["filename"],
+                self.model_paths[ModelType.LAMA_MANGA],
+                verbose=verbose,
+            )
+            state_dict = {
+                f"generator.{key}": tensor
+                for key, tensor in load_file(str(path)).items()
+            }
+            model = (
+                ModelLoader().load_from_state_dict(state_dict).to(self.device).eval()
+            )
+            self.models[ModelType.LAMA_MANGA] = model
+            log_message("LaMa manga inpainting model loaded.", verbose=verbose)
+            return model
+
+    def unload_lama_manga(self, verbose: bool = False):
+        if self.is_loaded(ModelType.LAMA_MANGA):
+            self.unload_model(ModelType.LAMA_MANGA, force_gc=True, verbose=verbose)
+            log_message("LaMa manga inpainting model unloaded.", verbose=verbose)
+
+    def load_flux3_klein_sdnq(self, low_vram: bool = False, verbose: bool = False):
+        """Load the Flux.3 Image Klein SDNQ 4-bit modular pipeline."""
+        with self._lock:
+            if self.is_loaded(ModelType.FLUX3_KLEIN_SDNQ_PIPELINE):
+                return self.models[ModelType.FLUX3_KLEIN_SDNQ_PIPELINE]
+
+            log_message("Loading Flux.3 Image Klein SDNQ model...", verbose=verbose)
+            try:
+                from diffusers import ComponentsManager, ModularPipeline
+                from sdnq import SDNQConfig  # noqa: F401
+
+                repo_id = self.model_hf_repos[ModelType.FLUX3_KLEIN_SDNQ_PIPELINE][
+                    "repo_id"
+                ]
+                cache_dir = self._hf_cache_dir(self.flux_cache_dir)
+                blocks = ModularPipeline.from_pretrained(
+                    repo_id, cache_dir=cache_dir
+                ).blocks
+                if "prompt_upsampler" in blocks.sub_blocks:
+                    blocks.sub_blocks.pop("prompt_upsampler")
+                components_manager = None if low_vram else ComponentsManager()
+                pipeline = blocks.init_pipeline(
+                    repo_id, components_manager=components_manager
+                )
+                pipeline.load_components(dtype=self.dtype, cache_dir=cache_dir)
+                self._apply_sdnq_options(
+                    (pipeline.transformer, pipeline.text_encoder), verbose=verbose
+                )
+                if not low_vram and components_manager is not None:
+                    components_manager.enable_auto_cpu_offload(device=self.device)
+                else:
+                    pipeline.to(self.device)
+                self.models[ModelType.FLUX3_KLEIN_SDNQ_PIPELINE] = pipeline
+                log_message("Flux.3 Image Klein SDNQ model loaded.", verbose=verbose)
+                return pipeline
+            except Exception as e:
+                raise ModelError(f"Failed to load Flux.3 Image Klein SDNQ model: {e}") from e
+
+    def unload_flux3_klein_models(self, verbose: bool = False):
+        if self.is_loaded(ModelType.FLUX3_KLEIN_SDNQ_PIPELINE):
+            self.unload_model(
+                ModelType.FLUX3_KLEIN_SDNQ_PIPELINE, force_gc=True, verbose=verbose
+            )
+            log_message("Flux.3 Image Klein models unloaded.", verbose=verbose)
+
+    def load_qwen_image_21_sdnq(self, low_vram: bool = False, verbose: bool = False):
+        """Load the Qwen-Image 2.1 Turbo SDNQ 4-bit pipeline."""
+        with self._lock:
+            if self.is_loaded(ModelType.QWEN_IMAGE_21_SDNQ_PIPELINE):
+                return self.models[ModelType.QWEN_IMAGE_21_SDNQ_PIPELINE]
+
+            log_message("Loading Qwen-Image 2.1 Turbo SDNQ model...", verbose=verbose)
+            try:
+                from diffusers import QwenImage21Pipeline
+                from sdnq import SDNQConfig  # noqa: F401
+
+                repo_id = self.model_hf_repos[ModelType.QWEN_IMAGE_21_SDNQ_PIPELINE][
+                    "repo_id"
+                ]
+                pipeline = QwenImage21Pipeline.from_pretrained(
+                    repo_id,
+                    dtype=self.dtype,
+                    cache_dir=self._hf_cache_dir(self.flux_cache_dir),
+                )
+                self._apply_sdnq_options(
+                    (pipeline.transformer, pipeline.text_encoder), verbose=verbose
+                )
+                pipeline.enable_model_cpu_offload()
+                self.models[ModelType.QWEN_IMAGE_21_SDNQ_PIPELINE] = pipeline
+                log_message("Qwen-Image 2.1 Turbo SDNQ model loaded.", verbose=verbose)
+                return pipeline
+            except Exception as e:
+                raise ModelError(f"Failed to load Qwen-Image 2.1 Turbo SDNQ model: {e}") from e
+
+    def unload_qwen_image_21_models(self, verbose: bool = False):
+        if self.is_loaded(ModelType.QWEN_IMAGE_21_SDNQ_PIPELINE):
+            self.unload_model(
+                ModelType.QWEN_IMAGE_21_SDNQ_PIPELINE, force_gc=True, verbose=verbose
+            )
+            log_message("Qwen-Image 2.1 Turbo models unloaded.", verbose=verbose)
 
     def unload_all(self, verbose: bool = False):
         """Unload all models and free all GPU memory."""

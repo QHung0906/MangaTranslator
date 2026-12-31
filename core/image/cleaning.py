@@ -383,7 +383,20 @@ def process_single_bubble(
             raise CleaningError(f"Empty mask for detection {detection_bbox}")
 
         mean_pixel_value = np.mean(masked_pixels)
-        is_black_bubble = mean_pixel_value < GRAYSCALE_MIDPOINT
+        erode_radius = max(4.0, min(crop_width, crop_height) * 0.12)
+        base_dist = cv2.distanceTransform(
+            base_mask, cv2.DIST_L2, DISTANCE_TRANSFORM_MASK_SIZE
+        )
+        core_pixels = img_gray[(base_mask == 255) & (base_dist >= erode_radius)]
+        if core_pixels.size == 0:
+            core_pixels = masked_pixels
+        core_median = float(np.median(core_pixels))
+        # Rectangular detector masks include white margins outside spiked/irregular dark bubbles,
+        # which can push mean_pixel_value above 128 even when the bubble interior is dark.
+        is_black_bubble = (
+            mean_pixel_value < GRAYSCALE_MIDPOINT
+            or core_median < GRAYSCALE_MIDPOINT
+        )
         fill_color_bgr = (0, 0, 0) if is_black_bubble else (255, 255, 255)
         is_colored_bubble = False
         sample_color_bgr: tuple[int, int, int] = fill_color_bgr
@@ -405,7 +418,7 @@ def process_single_bubble(
         )
         thresholded_roi = np.zeros_like(img_gray)
 
-        if use_otsu_threshold:
+        if use_otsu_threshold or is_black_bubble:
             roi_pixels_for_otsu = roi_for_thresholding[roi_indices]
             thresh_val, _ = cv2.threshold(
                 roi_pixels_for_otsu, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
@@ -510,91 +523,108 @@ def process_single_bubble(
                 x, y, w, h = cv2.boundingRect(largest_contour)
                 text_bbox = (x + ox, y + oy, x + ox + w, y + oy + h)
                 if glyph_prob is not None:
-                    # Within the same shrunk ROI as the fill, so where letters cross
-                    # the outline, the outline is kept
+                    # Restrict glyph recovery strictly inside the resolved bubble contour
+                    # so rectangular/oversized detector masks never paint blobs outside outlines
                     final_crop = final_mask[crop]
-                    final_crop[
-                        glyphs_missed_by_fill(
-                            glyph_prob[crop],
-                            (base_mask == 255) & (shrunk_roi_mask == 255),
-                            final_crop == 255,
-                            (img_width, img_height),
+                    missed_glyphs = glyphs_missed_by_fill(
+                        glyph_prob[crop],
+                        (final_crop == 255) & (shrunk_roi_mask == 255),
+                        final_crop == 255,
+                        (img_width, img_height),
+                    )
+                    if is_black_bubble:
+                        # For black bubbles, keep only bright/white letters inside the bubble;
+                        # dark ink belongs to exterior SFX or drawings touching the edge
+                        missed_glyphs = missed_glyphs & (img_gray > 100)
+                    final_crop[missed_glyphs] = 255
+
+                # Sample bubble interior excluding exact text pixels and outline to determine true background color
+                sampling_mask = cv2.erode(
+                    base_mask, constraint_erosion_kernel, iterations=2
+                )
+                text_mask = cv2.bitwise_and(
+                    cv2.bitwise_not(thresholded_roi), shrunk_roi_mask
+                )
+                text_mask_dilated = cv2.dilate(
+                    text_mask, np.ones((3, 3), np.uint8), iterations=1
+                )
+                sampling_mask[text_mask_dilated == 255] = 0
+
+                solid_ratio = 1.0
+                if image_bgr is not None:
+                    sample_pixels_bgr = image_bgr[sampling_mask == 255]
+                    if sample_pixels_bgr.size == 0:
+                        sample_pixels_bgr = image_bgr[base_mask == 255]
+
+                    if sample_pixels_bgr.size > 0:
+                        med_bgr = np.median(sample_pixels_bgr, axis=0).astype(int)
+                        diffs = np.max(
+                            np.abs(sample_pixels_bgr.astype(int) - med_bgr), axis=1
                         )
-                    ] = 255
-
-                if classify_colored:
-                    # Sample bubble interior excluding exact text pixels and outline to determine if colored
-                    sampling_mask = cv2.erode(
-                        base_mask, constraint_erosion_kernel, iterations=2
-                    )
-                    text_mask = cv2.bitwise_and(
-                        cv2.bitwise_not(thresholded_roi), shrunk_roi_mask
-                    )
-                    text_mask_dilated = cv2.dilate(
-                        text_mask, np.ones((3, 3), np.uint8), iterations=1
-                    )
-                    sampling_mask[text_mask_dilated == 255] = 0
-
-                    if image_bgr is not None:
-                        sample_pixels_bgr = image_bgr[sampling_mask == 255]
-                        if sample_pixels_bgr.size == 0:
-                            sample_pixels_bgr = image_bgr[base_mask == 255]
-
-                        if sample_pixels_bgr.size > 0:
-                            med_bgr = np.median(sample_pixels_bgr, axis=0).astype(int)
-                            diffs = np.max(
-                                np.abs(sample_pixels_bgr.astype(int) - med_bgr), axis=1
-                            )
-                            solid_ratio = float(np.count_nonzero(diffs <= 15)) / float(
-                                len(sample_pixels_bgr)
-                            )
-
-                            if (
-                                med_bgr[0] >= 245
-                                and med_bgr[1] >= 245
-                                and med_bgr[2] >= 245
-                            ):
-                                fill_color_bgr = (255, 255, 255)
-                            elif (
-                                med_bgr[0] <= 10
-                                and med_bgr[1] <= 10
-                                and med_bgr[2] <= 10
-                            ):
-                                fill_color_bgr = (0, 0, 0)
-                            else:
-                                fill_color_bgr = (
-                                    int(med_bgr[0]),
-                                    int(med_bgr[1]),
-                                    int(med_bgr[2]),
-                                )
-                        else:
-                            fill_color_bgr = (255, 255, 255)
-                            solid_ratio = 0.0
-                    else:
-                        sample_pixels = img_gray[sampling_mask == 255]
-                        if sample_pixels.size == 0:
-                            sample_pixels = masked_pixels
-                        sample_values = sample_pixels.astype(np.uint8).flatten()
-                        med_val = (
-                            int(np.median(sample_values))
-                            if sample_values.size > 0
-                            else int(mean_pixel_value)
-                        )
-                        diffs = np.abs(sample_values.astype(int) - med_val)
                         solid_ratio = float(np.count_nonzero(diffs <= 15)) / float(
-                            max(len(sample_values), 1)
+                            len(sample_pixels_bgr)
                         )
-                        if med_val >= 245:
-                            fill_color_bgr = (255, 255, 255)
-                        elif med_val <= 10:
-                            fill_color_bgr = (0, 0, 0)
-                        else:
-                            fill_color_bgr = (med_val, med_val, med_val)
 
-                    log_prefix = "[SAM] " if is_sam else ""
+                        b, g, r = int(med_bgr[0]), int(med_bgr[1]), int(med_bgr[2])
+                        lum = 0.114 * b + 0.587 * g + 0.299 * r
+                        if is_black_bubble:
+                            # Guard against white-text contamination inside dark bubbles (Koharu measure.rs)
+                            if lum >= 128:
+                                dark_pixels = sample_pixels_bgr[
+                                    (
+                                        0.114 * sample_pixels_bgr[:, 0]
+                                        + 0.587 * sample_pixels_bgr[:, 1]
+                                        + 0.299 * sample_pixels_bgr[:, 2]
+                                    )
+                                    < 128
+                                ]
+                                if dark_pixels.size > 0:
+                                    dark_med = np.median(dark_pixels, axis=0).astype(int)
+                                    b, g, r = int(dark_med[0]), int(dark_med[1]), int(dark_med[2])
+                                    lum = 0.114 * b + 0.587 * g + 0.299 * r
+                                else:
+                                    b, g, r, lum = 0, 0, 0, 0.0
+                            fill_color_bgr = (0, 0, 0) if lum <= 25 else (b, g, r)
+                        elif lum >= 245:
+                            fill_color_bgr = (255, 255, 255)
+                        elif lum <= 15:
+                            fill_color_bgr = (255, 255, 255)
+                        else:
+                            fill_color_bgr = (b, g, r)
+                    else:
+                        fill_color_bgr = (0, 0, 0) if is_black_bubble else (255, 255, 255)
+                        solid_ratio = 0.0
+                else:
+                    sample_pixels = img_gray[sampling_mask == 255]
+                    if sample_pixels.size == 0:
+                        sample_pixels = masked_pixels
+                    sample_values = sample_pixels.astype(np.uint8).flatten()
+                    med_val = (
+                        int(np.median(sample_values))
+                        if sample_values.size > 0
+                        else int(mean_pixel_value)
+                    )
+                    if is_black_bubble and med_val >= 128:
+                        dark_vals = sample_values[sample_values < 128]
+                        med_val = int(np.median(dark_vals)) if dark_vals.size > 0 else 0
+                    diffs = np.abs(sample_values.astype(int) - med_val)
+                    solid_ratio = float(np.count_nonzero(diffs <= 15)) / float(
+                        max(len(sample_values), 1)
+                    )
+                    if is_black_bubble:
+                        fill_color_bgr = (0, 0, 0) if med_val <= 25 else (med_val, med_val, med_val)
+                    elif med_val >= 245:
+                        fill_color_bgr = (255, 255, 255)
+                    elif med_val <= 15:
+                        fill_color_bgr = (255, 255, 255)
+                    else:
+                        fill_color_bgr = (med_val, med_val, med_val)
+
+                sample_color_bgr = fill_color_bgr
+                log_prefix = "[SAM] " if is_sam else ""
+                if classify_colored:
                     if solid_ratio >= SOLID_RATIO_THRESHOLD:
                         is_colored_bubble = False
-                        sample_color_bgr = fill_color_bgr
                         log_message(
                             f"{log_prefix}Detection {detection_bbox}: solid color {fill_color_bgr} "
                             f"(solid_ratio={solid_ratio:.2f})",
@@ -602,15 +632,24 @@ def process_single_bubble(
                         )
                     else:
                         is_colored_bubble = True
-                        sample_color_bgr = fill_color_bgr
                         log_message(
                             f"{log_prefix}Detection {detection_bbox}: non-solid/gradient "
                             f"(solid_ratio={solid_ratio:.2f})",
                             verbose=verbose,
                         )
+                else:
+                    is_colored_bubble = False
+                    log_message(
+                        f"{log_prefix}Detection {detection_bbox}: sampled background color {fill_color_bgr}",
+                        verbose=verbose,
+                    )
 
                 art_mask = None
-                if glyph_prob is not None and not is_colored_bubble:
+                if (
+                    glyph_prob is not None
+                    and not is_colored_bubble
+                    and not is_black_bubble
+                ):
                     # On non-solid backgrounds the "ink" is shading, which would stay
                     # as islands in a flat fill
                     art_crop = art_in_fill(
@@ -643,7 +682,7 @@ def process_single_bubble(
                         hsv = cv2.cvtColor(
                             np.uint8([[sampled_bgr]]), cv2.COLOR_BGR2HSV
                         )[0][0]
-                        if hsv[1] < 25:
+                        if hsv[1] < 25 or is_black_bubble:
                             b, g, r = (
                                 fill_color_bgr[0],
                                 fill_color_bgr[1],
@@ -651,7 +690,9 @@ def process_single_bubble(
                             )
                             luminance = 0.114 * b + 0.587 * g + 0.299 * r
                             text_color_bgr = (
-                                (0, 0, 0) if luminance >= 128 else (255, 255, 255)
+                                (255, 255, 255)
+                                if (is_black_bubble or luminance < 128)
+                                else (0, 0, 0)
                             )
                         else:
                             text_color_bgr = sampled_bgr
@@ -708,6 +749,7 @@ def clean_speech_bubbles(
     request_coordinator: Any | None = None,
     flux_preserve_art: bool = True,
     glyph_map: PageGlyphMap | None = None,
+    **kwargs,
 ):
     """
     Clean speech bubbles using YOLO/SAM masks and optional Flux inpainting for colored bubbles.
@@ -753,10 +795,14 @@ def clean_speech_bubbles(
     """
     try:
         if isinstance(image_input, (str, Path)):
-            pil_image = Image.open(image_input)
+            pil_image = Image.open(image_input).convert("RGB")
             image_path = image_input
         else:
-            pil_image = image_input
+            pil_image = (
+                image_input
+                if image_input.mode == "RGB"
+                else image_input.convert("RGB")
+            )
             image_path = None  # In-memory image has no path
 
         image = pil_to_cv2(pil_image)
