@@ -15,14 +15,18 @@ from threading import Thread
 
 
 def custom_except_hook(gr, exc_type, exc_value, exc_traceback):
+    from utils.logging import log_message
+
     if issubclass(exc_type, gr.Error):
-        print(f"Gradio-handled Error: {exc_value}")
+        log_message(f"Gradio-handled Error: {exc_value}", always_print=True)
     else:
         import traceback
 
-        print("--- Uncaught Exception ---")
-        traceback.print_exception(exc_type, exc_value, exc_traceback)
-        print("--------------------------")
+        log_message("--- Uncaught Exception ---", always_print=True)
+        tb_lines = traceback.format_exception(exc_type, exc_value, exc_traceback)
+        for line in "".join(tb_lines).splitlines():
+            log_message(line, always_print=True)
+        log_message("--------------------------", always_print=True)
 
 
 def _get_pytorch_version_tuple(version_str):
@@ -57,6 +61,9 @@ def main():
         "--cpu", action="store_true", help="Force CPU usage even if CUDA is available"
     )
     args = parser.parse_args()
+    from utils.logging import init_file_logging
+
+    init_file_logging()
 
     import gradio as gr
     import torch

@@ -439,7 +439,7 @@ def main():
         "--ocr-method",
         type=str,
         default="LLM",
-        choices=["LLM", "manga-ocr", "paddleocr-vl-1.6"],
+        choices=["LLM", "manga-ocr", "paddleocr-vl-1.6", "hayai-ocr-v2.5-nova", "baberu-ocr"],
         help=(
             "Determines whether to use a vision-capable LLM or a local OCR model for OCR. "
             "Local OCR options enable text-only LLMs for translation "
@@ -1086,6 +1086,10 @@ def main():
     )
 
     args = parser.parse_args()
+
+    from utils.logging import init_file_logging
+
+    init_file_logging()
 
     if args.osb_flux_backend == "nunchaku" and args.osb_inpainting_method in (
         "flux_klein_9b",
