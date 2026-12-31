@@ -226,6 +226,55 @@ def _polygon_mask(
         return None
 
 
+def _detect_bbox_edge_bleed(
+    final_crop: np.ndarray,
+    crop_bbox: tuple[int, int, int, int],
+    min_run_ratio: float = 0.20,
+) -> bool:
+    """Return True if a white-bubble fill runs flat along a detector bbox edge."""
+    h, w = final_crop.shape[:2]
+    x1, y1, x2, y2 = crop_bbox
+    x1, y1 = max(0, x1), max(0, y1)
+    x2, y2 = min(w, x2), min(h, y2)
+    if x2 - x1 < 8 or y2 - y1 < 8:
+        return False
+    sides = (
+        final_crop[y1:y2, x1] == 255,
+        final_crop[y1:y2, x2 - 1] == 255,
+        final_crop[y1, x1:x2] == 255,
+        final_crop[y2 - 1, x1:x2] == 255,
+    )
+    return any(
+        side.size > 0 and float(np.count_nonzero(side)) / side.size >= min_run_ratio
+        for side in sides
+    )
+
+
+def _protect_border_connected_ink(
+    final_crop: np.ndarray,
+    img_gray: np.ndarray,
+    glyph_prob_crop: np.ndarray | None = None,
+    dark_threshold: int = 120,
+) -> None:
+    """Remove dark outline/art ink touching the fill boundary from final_crop in place."""
+    if not np.any(final_crop):
+        return
+    eroded = cv2.erode(final_crop, np.ones((3, 3), np.uint8), iterations=1)
+    boundary = cv2.bitwise_and(final_crop, cv2.bitwise_not(eroded))
+    dark_in_fill = ((img_gray < dark_threshold) & (final_crop == 255)).astype(np.uint8)
+    if not np.any(dark_in_fill & (boundary == 255)):
+        return
+    num_labels, labels = cv2.connectedComponents(dark_in_fill)
+    border_labels = np.unique(labels[boundary == 255])
+    border_labels = border_labels[border_labels != 0]
+    if border_labels.size == 0:
+        return
+    outline_mask = np.isin(labels, border_labels)
+    if glyph_prob_crop is not None:
+        outline_mask &= glyph_prob_crop < 0.25
+    final_crop[outline_mask] = 0
+
+
 def _shift_bbox(bbox, dx: int, dy: int) -> tuple:
     x1, y1, x2, y2 = bbox
     return (x1 - dx, y1 - dy, x2 - dx, y2 - dy)
@@ -417,6 +466,7 @@ def process_single_bubble(
             cv2.bitwise_not(roi_gray) if is_black_bubble else roi_gray
         )
         thresholded_roi = np.zeros_like(img_gray)
+        bg_level = float(mean_pixel_value)
 
         if use_otsu_threshold or is_black_bubble:
             roi_pixels_for_otsu = roi_for_thresholding[roi_indices]
@@ -441,6 +491,9 @@ def process_single_bubble(
                     bg_pixels = roi_for_thresholding[base_mask == 255]
                 bg_level = float(np.percentile(bg_pixels, 75))
                 threshold = round(thresholding_value * bg_level / 255)
+                if not is_black_bubble and bg_level >= 245:
+                    # Keep pure-white bubbles from absorbing light gray skin/screen tones outside broken outlines.
+                    threshold = max(threshold, 235)
                 log_message(
                     f"{'[SAM]' if is_sam else ''}  Auto threshold: {threshold} "
                     f"(background={bg_level:.0f})",
@@ -537,6 +590,35 @@ def process_single_bubble(
                         # dark ink belongs to exterior SFX or drawings touching the edge
                         missed_glyphs = missed_glyphs & (img_gray > 100)
                     final_crop[missed_glyphs] = 255
+
+                if not is_black_bubble:
+                    final_crop = final_mask[crop]
+                    gp_crop = glyph_prob[crop] if glyph_prob is not None else None
+                    if (
+                        gp_crop is not None
+                        and detection_bbox is not None
+                        and _detect_bbox_edge_bleed(
+                            final_crop, _shift_bbox(detection_bbox, ox, oy)
+                        )
+                    ):
+                        glyph_only = (gp_crop >= 0.25).astype(np.uint8) * 255
+                        if np.any(glyph_only):
+                            glyph_only = cv2.dilate(
+                                glyph_only, np.ones((5, 5), np.uint8), iterations=1
+                            )
+                            narrowed = cv2.bitwise_and(final_crop, glyph_only)
+                            if np.any(narrowed):
+                                final_crop[:] = narrowed
+                                log_message(
+                                    f"{'[SAM]' if is_sam else ''}Detection {detection_bbox}: "
+                                    "bbox-edge bleed detected; narrowed fill to glyph strokes",
+                                    verbose=verbose,
+                                )
+                    _protect_border_connected_ink(
+                        final_crop,
+                        img_gray,
+                        glyph_prob_crop=gp_crop,
+                    )
 
                 # Sample bubble interior excluding exact text pixels and outline to determine true background color
                 sampling_mask = cv2.erode(
