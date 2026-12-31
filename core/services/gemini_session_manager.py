@@ -282,6 +282,11 @@ class GeminiChatSession:
                 skip_bubble_sfx=skip_bubble_sfx,
             )
         self.history: List[Dict[str, Any]] = []
+        self.glossary_path: Optional[str] = None
+        self.addressing_table: str = ""
+        self.story_summary: str = ""
+        self.last_page_name: str = ""
+        self.last_page_text: str = ""
         self._cancel_requested = False
         self.notification_stack = NotificationStack(max_items=3, default_ttl=4.0)
 
@@ -341,9 +346,17 @@ class GeminiChatSession:
         self.notification_stack.push(message, level=level, ttl=ttl)
         return self.get_status_html()
 
+    def reset_memory_state(self):
+        self.glossary_path = None
+        self.addressing_table = ""
+        self.story_summary = ""
+        self.last_page_name = ""
+        self.last_page_text = ""
+
     def reset(self):
         self._cancel_requested = True
         self.history = []
+        self.reset_memory_state()
         self.notification_stack.clear()
 
     def cancel_and_rotate_key(self) -> str:
@@ -367,6 +380,7 @@ class GeminiChatSession:
         max_output_tokens: int = 8192,
         timeout: int = 120,
         expect_translation: Optional[bool] = None,
+        use_history: bool = True,
     ):
         """
         Generator sending user message to Gemini, streaming status updates (including API key attempts & errors)
@@ -390,14 +404,15 @@ class GeminiChatSession:
             if not is_opencode_available():
                 raise RuntimeError("OpenCode CLI tool not found on system PATH.")
             self._cancel_requested = False
-            self.history.append({"role": "user", "parts": [{"text": user_text}]})
+            if use_history:
+                self.history.append({"role": "user", "parts": [{"text": user_text}]})
             self.notification_stack.push(
                 f"⏳ Sending request to OpenCode ({self.model_name})...",
                 level="info",
             )
             yield self.get_status_html(), None
 
-            if len(self.history) > 1:
+            if use_history and len(self.history) > 1:
                 history_context = []
                 for msg in self.history[:-1]:
                     role = "User" if msg.get("role") == "user" else "Assistant"
@@ -420,12 +435,12 @@ class GeminiChatSession:
                     timeout=opencode_timeout,
                 )
                 if self._cancel_requested:
-                    if self.history and self.history[-1].get("role") == "user":
+                    if use_history and self.history and self.history[-1].get("role") == "user":
                         self.history.pop()
                     raise RuntimeError("Request cancelled by user.")
 
                 if is_refusal_response(model_text):
-                    if self.history and self.history[-1].get("role") == "user":
+                    if use_history and self.history and self.history[-1].get("role") == "user":
                         self.history.pop()
                     clean_snippet = model_text.strip().replace("\n", " ")[:160]
                     raise RuntimeError(
@@ -433,14 +448,15 @@ class GeminiChatSession:
                     )
 
                 if should_expect_trans and not is_valid_translation_output(model_text, is_batch=True):
-                    if self.history and self.history[-1].get("role") == "user":
+                    if use_history and self.history and self.history[-1].get("role") == "user":
                         self.history.pop()
                     clean_snippet = model_text.strip().replace("\n", " ")[:160]
                     raise RuntimeError(
                         f"OpenCode returned invalid translation output (missing '||' or too short): \"{clean_snippet}...\""
                     )
 
-                self.history.append({"role": "model", "parts": [{"text": model_text}]})
+                if use_history:
+                    self.history.append({"role": "model", "parts": [{"text": model_text}]})
                 self.notification_stack.push(
                     f"✅ Completed successfully (OpenCode: {self.model_name})",
                     level="success",
@@ -448,7 +464,7 @@ class GeminiChatSession:
                 yield self.get_status_html("(OpenCode)"), model_text
                 return
             except Exception as e:
-                if self.history and self.history[-1].get("role") == "user":
+                if use_history and self.history and self.history[-1].get("role") == "user":
                     self.history.pop()
                 raise e
 
@@ -457,7 +473,8 @@ class GeminiChatSession:
             raise ValueError("No API Key found in API Key Vault or configuration.")
 
         self._cancel_requested = False
-        self.history.append({"role": "user", "parts": [{"text": user_text}]})
+        if use_history:
+            self.history.append({"role": "user", "parts": [{"text": user_text}]})
 
         safety_settings_config = [
             {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
@@ -500,8 +517,13 @@ class GeminiChatSession:
 
         api_version = "v1beta"
 
+        request_contents = (
+            self.history
+            if use_history
+            else [{"role": "user", "parts": [{"text": user_text}]}]
+        )
         payload = {
-            "contents": self.history,
+            "contents": request_contents,
             "generationConfig": generation_config,
             "safetySettings": safety_settings_config,
             "systemInstruction": {"parts": [{"text": self.system_instruction}]},
@@ -513,7 +535,7 @@ class GeminiChatSession:
         try:
             for attempt in range(num_keys):
                 if self._cancel_requested:
-                    if self.history and self.history[-1].get("role") == "user":
+                    if use_history and self.history and self.history[-1].get("role") == "user":
                         self.history.pop()
                     raise RuntimeError("Request cancelled by user.")
 
@@ -529,7 +551,7 @@ class GeminiChatSession:
                 try:
                     resp = session_http.post(url, json=payload, timeout=effective_timeout)
                     if self._cancel_requested:
-                        if self.history and self.history[-1].get("role") == "user":
+                        if use_history and self.history and self.history[-1].get("role") == "user":
                             self.history.pop()
                         raise RuntimeError("Request cancelled by user.")
 
@@ -551,7 +573,7 @@ class GeminiChatSession:
                             if parts:
                                 model_text = "".join(p.get("text", "") for p in parts)
                                 if is_refusal_response(model_text):
-                                    if self.history and self.history[-1].get("role") == "user":
+                                    if use_history and self.history and self.history[-1].get("role") == "user":
                                         self.history.pop()
                                     clean_snippet = model_text.strip().replace("\n", " ")[:160]
                                     raise RuntimeError(
@@ -559,14 +581,15 @@ class GeminiChatSession:
                                     )
 
                                 if should_expect_trans and not is_valid_translation_output(model_text, is_batch=True):
-                                    if self.history and self.history[-1].get("role") == "user":
+                                    if use_history and self.history and self.history[-1].get("role") == "user":
                                         self.history.pop()
                                     clean_snippet = model_text.strip().replace("\n", " ")[:160]
                                     raise RuntimeError(
                                         f"Gemini returned invalid translation output (missing '||' or too short): \"{clean_snippet}...\""
                                     )
 
-                                self.history.append({"role": "model", "parts": [{"text": model_text}]})
+                                if use_history:
+                                    self.history.append({"role": "model", "parts": [{"text": model_text}]})
                                 with trans_module._API_KEY_LOCK:
                                     trans_module._CURRENT_API_KEY_INDEX = (idx + 1) % num_keys
                                 self.notification_stack.push(f"✅ Completed successfully (Key #{key_pos}/{num_keys})", level="success")
@@ -604,7 +627,7 @@ class GeminiChatSession:
         finally:
             session_http.close()
 
-        if self.history and self.history[-1].get("role") == "user":
+        if use_history and self.history and self.history[-1].get("role") == "user":
             self.history.pop()
         raise RuntimeError(f"All {num_keys} API keys failed on model '{self.model_name}' (Last error: {last_err}).")
 
