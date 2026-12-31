@@ -1472,6 +1472,8 @@ class ModelManager:
             log_message(f"Unloading {model_type.value}...", verbose=verbose)
             del self.models[model_type]
             self.models[model_type] = None
+            if model_type == ModelType.TEXT_SAM:
+                self._text_sam_parked = False
 
             if force_gc:
                 empty_cache(self.device)
@@ -1639,7 +1641,11 @@ class ModelManager:
                 for key, tensor in load_file(str(path)).items()
             }
             model = (
-                ModelLoader().load_from_state_dict(state_dict).to(self.device).eval()
+                ModelLoader()
+                .load_from_state_dict(state_dict)
+                .to(self.device)
+                .float()
+                .eval()
             )
             self.models[ModelType.LAMA_MANGA] = model
             log_message("LaMa manga inpainting model loaded.", verbose=verbose)
@@ -1740,6 +1746,7 @@ class ModelManager:
                 if self.is_loaded(model_type):
                     del self.models[model_type]
                     self.models[model_type] = None
+            self._text_sam_parked = False
 
             empty_cache(self.device)
             log_message("All models unloaded.", verbose=verbose)

@@ -26,6 +26,7 @@ from core.image.glyph_mask import (
     THRESHOLD as GLYPH_THRESHOLD,
     glyph_dilation_radius,
     group_glyphs,
+    lama_box_margin,
     verified_glyph_box,
     verified_glyph_boxes,
     texts_sharing_detections,
@@ -1473,6 +1474,64 @@ def slice_large_flux_candidate(
     return sub_candidates if sub_candidates else [candidate]
 
 
+def _clip_mask_to_bbox(
+    mask: np.ndarray,
+    clip_bbox: Optional[tuple[int, int, int, int]],
+) -> np.ndarray:
+    mask_bool = np.asarray(mask, dtype=bool)
+    if clip_bbox is None:
+        return mask_bool
+    img_h, img_w = mask_bool.shape[:2]
+    x1, y1, x2, y2 = clip_bbox
+    x1, x2 = max(0, min(img_w, x1)), max(0, min(img_w, x2))
+    y1, y2 = max(0, min(img_h, y1)), max(0, min(img_h, y2))
+    clipped = np.zeros_like(mask_bool, dtype=bool)
+    clipped[y1:y2, x1:x2] = mask_bool[y1:y2, x1:x2]
+    return clipped
+
+
+def _glyph_inpaint_mask(
+    work: OutsideTextWork,
+    combined_mask: np.ndarray,
+    composite_clip_bbox: Optional[tuple[int, int, int, int]],
+) -> tuple[np.ndarray, Optional[tuple[int, int, int, int]]]:
+    """Clip region mask to its text box and shrink to dilated glyphs for LaMa.
+
+    Allows edge glyphs up to `lama_box_margin` past a tight box to clear outlines.
+    """
+    box_mask = _clip_mask_to_bbox(combined_mask, composite_clip_bbox)
+    if composite_clip_bbox is None:
+        return work.glyph_map.lama_mask(box_mask), None
+    img_h, img_w = box_mask.shape[:2]
+    margin = lama_box_margin((img_w, img_h))
+    x1, y1, x2, y2 = composite_clip_bbox
+    expanded_bbox = (
+        max(0, x1 - margin),
+        max(0, y1 - margin),
+        min(img_w, x2 + margin),
+        min(img_h, y2 + margin),
+    )
+    spill_mask = np.zeros_like(box_mask, dtype=bool)
+    spill_mask[
+        expanded_bbox[1] : expanded_bbox[3], expanded_bbox[0] : expanded_bbox[2]
+    ] = True
+    total_bubble = getattr(work, "total_bubble_mask", None)
+    if total_bubble is not None:
+        spill_mask &= ~total_bubble
+    refined = work.glyph_map.lama_mask(box_mask, spill_mask=spill_mask)
+    if total_bubble is not None:
+        refined = refined & ~total_bubble
+    if refined.any():
+        ry, rx = np.where(refined)
+        expanded_bbox = (
+            min(expanded_bbox[0], int(rx.min())),
+            min(expanded_bbox[1], int(ry.min())),
+            max(expanded_bbox[2], int(rx.max()) + 1),
+            max(expanded_bbox[3], int(ry.max()) + 1),
+        )
+    return refined, expanded_bbox
+
+
 def _maybe_composite_glyphs(
     before_img: Image.Image,
     after_img: Image.Image,
@@ -1688,6 +1747,24 @@ def finish_outside_text_work(
             except Exception as e:
                 log_message(
                     f"Flux Kontext unavailable ({e}), falling back to OpenCV",
+                    verbose=verbose,
+                )
+
+        if inpainting_method == "lama_manga":
+            try:
+                inpainter = make_flux_inpainter(
+                    "lama_manga",
+                    device=config.device,
+                    luminance_correction=config.outside_text.flux_luminance_correction,
+                    verbose=verbose,
+                )
+                log_message(
+                    "Using LaMa Manga for OSB inpainting",
+                    verbose=verbose,
+                )
+            except Exception as e:
+                log_message(
+                    f"LaMa Manga unavailable ({e}), falling back to OpenCV",
                     verbose=verbose,
                 )
 
@@ -2389,13 +2466,22 @@ def finish_outside_text_work(
                         flux_fail_reason = "Flux inpainter unavailable"
                     else:
                         try:
+                            inpaint_mask = combined_mask
+                            inpaint_clip_bbox = composite_clip_bbox
+                            if (
+                                inpainting_method == "lama_manga"
+                                and getattr(work, "glyph_map", None) is not None
+                            ):
+                                inpaint_mask, inpaint_clip_bbox = _glyph_inpaint_mask(
+                                    work, combined_mask, composite_clip_bbox
+                                )
                             inpainted_image = inpainter.inpaint_mask(
                                 current_image,
-                                combined_mask,
+                                inpaint_mask,
                                 seed=region_seed,
                                 verbose=verbose,
                                 strict_mask_clipping=True,
-                                composite_clip_bbox=composite_clip_bbox,
+                                composite_clip_bbox=inpaint_clip_bbox,
                             )
                             if inpainted_image is current_image:
                                 flux_failed = True
