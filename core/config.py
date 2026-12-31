@@ -138,6 +138,8 @@ class TranslationConfig:
     context_image_max_side_pixels: int = 1024
     previous_context_image_count: int = 0
     previous_context_text_count: int = 0
+    terminology_memory: bool = False
+    terminology_memory_path: Optional[str] = None
     osb_min_side_pixels: int = 128
     special_instructions: Optional[str] = None
     ocr_method: str = "LLM"  # "LLM", "manga-ocr", or "paddleocr-vl-1.6"

@@ -26,6 +26,7 @@ from core.config import (
     get_provider_api_key,
 )
 from core.scaling import scale_font_size, scale_length, scale_scalar
+from core.terminology import default_glossary_path, load_terms
 from core.validation import validate_config
 from utils.exceptions import (
     CancellationError,
@@ -34,6 +35,7 @@ from utils.exceptions import (
     ImageProcessingError,
     RenderingError,
     TranslationError,
+    ValidationError,
 )
 from utils.logging import log_message
 from utils.path_list import resolve_source_path, write_failed_paths
@@ -3435,6 +3437,18 @@ async def _batch_translate_parallel(
     return results
 
 
+def _check_glossary_path(path: Path) -> None:
+    """Fail the batch once up front instead of on every page."""
+    if path.is_dir():
+        raise ValidationError(f"Glossary file '{path}' is a folder, not a file.")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(exist_ok=True)
+        load_terms(path)
+    except (OSError, UnicodeDecodeError) as e:
+        raise ValidationError(f"Cannot use glossary file '{path}': {e}") from e
+
+
 def batch_translate_images(
     input_dir: Union[str, Path],
     config: MangaTranslatorConfig,
@@ -3445,6 +3459,7 @@ def batch_translate_images(
     source_path_map: Optional[Dict[str, str]] = None,
     batch_manual_translations: Optional[Dict[str, str]] = None,
     on_template_ready: Optional[Callable[[str, str], None]] = None,
+    glossary_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Process all images in a directory using a configuration object.
@@ -3537,6 +3552,25 @@ def batch_translate_images(
     if not image_files:
         log_message(f"No image files found in '{input_dir}'", always_print=True)
         return empty_results
+
+    glossary_path = None
+    translation_cfg = config.translation
+    if translation_cfg.terminology_memory:
+        from dataclasses import replace as _dc_replace
+
+        glossary_path = translation_cfg.terminology_memory_path
+        if not glossary_path:
+            glossary_path = str(
+                default_glossary_path(glossary_name or image_files[0].stem)
+            )
+            config = _dc_replace(
+                config,
+                translation=_dc_replace(
+                    translation_cfg, terminology_memory_path=glossary_path
+                ),
+            )
+        _check_glossary_path(Path(glossary_path))
+        log_message(f"Terminology memory: {glossary_path}", always_print=True)
 
     total_images = len(image_files)
     start_batch_time = time.time()
@@ -3723,6 +3757,9 @@ def batch_translate_images(
         log_message(f"Failed: {results['error_count']} images", always_print=True)
         for filename, error_msg in results["errors"].items():
             log_message(f"  - {filename}: {error_msg}", always_print=True)
+
+    if glossary_path:
+        results["glossary_path"] = glossary_path
 
     # failed_paths = results.get("failed_image_paths") or []
     # if failed_paths:

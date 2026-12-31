@@ -15,6 +15,13 @@ from core.image.ocr_detection import (
     extract_text_with_manga_ocr,
     extract_text_with_paddle_ocr_vl,
 )
+from core.terminology import (
+    NEW_TERMS_MARKER,
+    format_glossary_section,
+    load_terms,
+    record_new_terms,
+    split_new_terms,
+)
 from utils.endpoints import (
     call_anthropic_endpoint,
     call_deepseek_endpoint,
@@ -145,6 +152,11 @@ def apply_visual_banners_to_b64_list(images_b64: List[str], mime_types: List[str
     return bannered_list
 
 
+def _may_have_ruby(input_language: Optional[str]) -> bool:
+    lang_clean = (input_language or "").strip().lower()
+    return not lang_clean or lang_clean == "auto" or _is_no_space_language(lang_clean)
+
+
 def _build_system_prompt_ocr(
     input_language: Optional[str],
     reading_direction: str,
@@ -154,6 +166,23 @@ def _build_system_prompt_ocr(
         "right-to-left"
         if (reading_direction or "rtl").lower() == "rtl"
         else "left-to-right"
+    )
+    has_ruby = _may_have_ruby(input_language)
+    is_no_space = _is_no_space_language(input_language)
+    spacing_rule = (
+        "Add no space at a join unless the source has one."
+        if is_no_space
+        else "Put a single space at each join."
+    )
+    script_note = (
+        " In vertical Japanese text, distinguish the prolongation mark (`ー`) from dashes (`―`) and keep small kana (`っ`, `ゃ`, `ゅ`, `ょ`) accurate."
+        if has_ruby
+        else ""
+    )
+    ruby_rule = (
+        "\n- **Ruby/Furigana Policy:** Transcribe the main text, kana included, and skip the small phonetic ruby printed beside it. The one exception is ruby giving a reading that the base text does not imply (a personal or place name, or a deliberately different word): append that reading once, in parentheses directly after the word, e.g. `宇宙(そら)`."
+        if has_ruby
+        else ""
     )
 
     return f"""
@@ -167,11 +196,10 @@ Your sole purpose is to accurately transcribe the original text from a series of
 - **Visual Index Banners:** Each image crop features a dark header banner at the very top displaying `[ #i ]` (e.g. `[ #1 ]`, `[ #2 ]`...). Line `i:` MUST transcribe the text from the crop with header `[ #i ]`.
 - **Ignore Header Text:** Do NOT transcribe the header text `[ #i ]` itself. Transcribe only the manga text inside the crop below the banner.
 - **Reading Context:** The image crops are presented in a {direction} reading order. Do not reorder them.
-- **Transcription Policy:** Preserve all original punctuation, ellipses, and casing. Collapse multi-line text into a single line, separated by a single space.
-- **Ignore Policy:** Ignore all non-text visual elements (borders, tails, watermarks, etc.).
-- **Language Focus:** Transcribe only the original {lang_label}text.
-- **Ruby/Furigana Policy:** If small phonetic characters (ruby/furigana) are present, you must ignore them and transcribe only the main, larger base text.
-- **Visual Emphasis Policy:** If the source text is visually emphasized (bold, slanted, etc.), you must mirror that emphasis in your transcription using markdown-style markers: `*italic*` for slanted text, `**bold**` for bold text, `***bold-italic***` for both.
+- **Transcription Policy:** Preserve all original punctuation, ellipses, and casing. Join multi-line text into a single line. {spacing_rule}{script_note}
+- **Ignore Policy:** Ignore all non-text visual elements (borders, tails, watermarks, and stray text from neighboring bubbles cut off at the crop's edge).
+- **Language Focus:** Transcribe only the original {lang_label}text.{ruby_rule}
+- **Visual Emphasis Policy:** Mark text drawn clearly heavier than ordinary dialogue lettering as `**bold**`, clearly slanted text or text with emphasis dots (bouten) beside it as `*italic*`, and text that is both as `***bold-italic***`. Ordinary lettering gets no markers.
 - **Quotes:** Do not wrap the transcribed text in quotation marks unless they are explicitly present in the image.
 - **Edge Cases:**
   - If an image contains standalone periods/ellipses, you must return it exactly as it appears.
@@ -198,8 +226,8 @@ def _format_previous_context_prompt_note(
         return (
             f" {previous_context_image_count} previous source page image(s) are "
             "attached as visual reference, and transcribed text from "
-            f"{previous_context_text_count} previous source page(s) is provided "
-            "in `## PREVIOUS PAGE TRANSCRIPTS`. Image order: "
+            f"{previous_context_text_count} previous source page(s) is inside "
+            "`<previous_pages>`. Image order: "
             f"{image_order}. Use this previous-page context only as narrative "
             "reference; do not transcribe, translate, or renumber previous-page "
             "material."
@@ -214,7 +242,7 @@ def _format_previous_context_prompt_note(
     if has_text:
         return (
             f" Transcribed text from {previous_context_text_count} previous "
-            "source page(s) is provided in `## PREVIOUS PAGE TRANSCRIPTS` "
+            "source page(s) is inside `<previous_pages>` "
             "as narrative reference only — do not translate or renumber it."
         )
 
@@ -230,6 +258,8 @@ def _build_system_prompt_translation(
     previous_context_text_count: int = 0,
     ocr_correction: bool = False,
     enable_do_like_osb: bool = False,
+    input_language: Optional[str] = None,
+    terminology_memory: bool = False,
 ) -> str:
     direction = (
         "right-to-left"
@@ -237,10 +267,27 @@ def _build_system_prompt_translation(
         else "left-to-right"
     )
     input_type = "transcriptions" if mode == "two-step" else "image crops"
+    has_ruby = _may_have_ruby(input_language)
+    cjk_output = _is_no_space_language(output_language)
+    english = output_language.strip().lower().startswith("english")
+
+    def example(text: str) -> str:
+        return f" (e.g. {text})" if english else ""
 
     cohesion_visual = (
-        " Refer to the full-page image to resolve ambiguous context."
+        " Refer to the full-page image to work out who is speaking, what is happening, what each sound effect belongs to, and bubble shapes (jagged for shouts, cloud or borderless for thoughts, rectangular boxes for narration)."
         if full_page_context
+        else ""
+    )
+
+    one_step_ruby_note = ""
+    if mode == "one-step" and has_ruby:
+        one_step_ruby_note = (
+            "\n  - **Vertical Japanese & Furigana:** Distinguish the prolongation mark (`ー`) from dashes (`―`) and keep small kana (`っ`, `ゃ`, `ゅ`, `ょ`) accurate. Skip small phonetic ruby unless it gives a reading the base text does not imply, in which case append it once in parentheses (e.g. `宇宙(そら)`)."
+        )
+    clipped_note = (
+        " If a character of the crop's own text is slightly clipped at the crop's border, use the full-page image to confirm it."
+        if (mode == "one-step" and full_page_context)
         else ""
     )
 
@@ -250,15 +297,15 @@ def _build_system_prompt_translation(
   - If an input line is the exact token `[NO TEXT]` or empty, you must output the exact token: `[NO TEXT]`.
   - If an input line is the exact token `[OCR FAILED]`, you must output it unchanged."""
     else:
-        edge_cases = """- **Edge Cases:**
+        edge_cases = f"""- **Edge Cases:**
   - If an image contains standalone periods/ellipses, you must return it exactly as it appears.
   - If an image contains NO text (e.g. only drawings, artwork, faces, or blank space), output the exact token: `[NO TEXT]`. Never borrow text from other locations.
-  - If text is indecipherable, you must return the exact token: `[OCR FAILED]`."""
+  - If text is indecipherable, you must return the exact token: `[OCR FAILED]`.{clipped_note}{one_step_ruby_note}"""
 
     previous_context_rule = ""
     if previous_context_image_count > 0 and previous_context_text_count > 0:
         previous_context_rule = """
-- **Previous Page Context:** Earlier source-page images and transcripts are visual/narrative context only; do not transcribe, translate, number, or count them. Use them to maintain consistency:
+- **Previous Page Context:** Earlier source-page images and text inside `<previous_pages>` are visual/narrative context only; do not transcribe, translate, number, or count them. Each is marked with how many pages back it is, so `1 back` is the page just before this one. Use them to maintain consistency:
   - **Proper Nouns:** Keep character names, place names, organizations, technique/skill/title names, honorifics, and stylized terms consistent with established usage.
   - **Character Voice:** Preserve each character's established voice, register, and pronoun choices.
   - **Referents:** Disambiguate callbacks, ongoing beats, or unclear references using prior visuals and dialogue."""  # noqa
@@ -270,7 +317,7 @@ def _build_system_prompt_translation(
   - **Referents:** Disambiguate callbacks, ongoing beats, or unclear references using prior context."""  # noqa
     elif previous_context_text_count > 0:
         previous_context_rule = """
-- **Previous Page Transcripts:** Earlier source-page transcribed text is provided as narrative context only — do not translate, number, or count it. Use it to maintain consistency:
+- **Previous Page Transcripts:** Earlier source-page text inside `<previous_pages>` is narrative context only — do not translate, number, or count it. Each is marked with how many pages back it is, so `1 back` is the page just before this one. Use it to maintain consistency:
   - **Proper Nouns:** Keep character names, place names, organizations, technique/skill/title names, honorifics, and stylized terms aligned with their established usage.
   - **Character Voice:** Preserve each character's established voice, register, and pronoun choices.
   - **Referents:** Disambiguate callbacks, ongoing beats, or unclear references using prior dialogue."""  # noqa
@@ -279,20 +326,36 @@ def _build_system_prompt_translation(
     if enable_do_like_osb:
         do_like_osb_rule = "\n  - **Stylized & Moan Speech Bubbles ([Do_like_OSB]):** If an input contains audible onomatopoeia, heavy moans/groans, hand-drawn stylized characters, or hearts (e.g. Ahh, Mmm, Churu, ♡...), prefix the translation output with `[Do_like_OSB]`. Example: `[Do_like_OSB] <translated text>`."
 
+    furigana_rule = (
+        "\n- **Furigana Readings:** A reading in parentheses directly after a word in a transcription, e.g. `宇宙(そら)`, is that word's furigana—the ruby is what the character says while the base text gives nuance or subtext. Use it to romanize the name or convey the intended meaning, and do not reproduce the parentheses."
+        if has_ruby
+        else ""
+    )
+    punctuation_rule = (
+        f"- **Punctuation:** Follow natural {output_language} comic punctuation conventions, preserve the source's relative pause length and dashes, and use quotation marks only where the source has them."
+        if cjk_output
+        else "- **Punctuation:** Translations are typeset in comic fonts inside narrow bubbles: write ellipses as three periods (`...`) rather than `…`; keep longer ellipses (`......`) only in standalone ellipsis-only bubbles. Use an em-dash (`—`) for abrupt cut-offs, interruptions, or where the source has a dash (`―`, `──`, `—`); otherwise join clauses with a comma or period, or rephrase. Render drawn-out tildes (`～`/`〜`) as stretched vowels or an ASCII `~` only for sing-song or teasing speech. Cap stacked punctuation (`!`, `?!`/`!?`, or at most `!!`). Use quotation marks only where the source has them."
+    )
+    casing_note = (
+        ""
+        if cjk_output
+        else " Keep normal sentence casing in dialogue—even when shouted in `**bold**` or `***bold-italic***`—so comic fonts render properly, and wrap trailing punctuation inside emphasis (`**Stop!**`, `*Wait...*`)."
+    )
+
     core_rules = f"""
 ## CORE RULES
 - **Reading Context:** The {input_type} are presented in a {direction} reading order. Do not reorder them.
-- **Cohesion:** Treat the input lines as a continuous narrative. Ensure the translation flows logically and naturally as a cohesive whole.{cohesion_visual}
-- **Fidelity:** Focus on intent; translate functionally rather than literally.
+- **Continuous Narrative:** The items are in reading order and form one continuous scene, so translate each with its neighbors in mind. Translate meaning, idioms, and intent rather than word for word—avoid literal translationese, and never insert inline translator notes (such as `(TL note: ...)` or `(lit. ...)`). Infer omitted subjects and pronouns from the scene and prior pages, and avoid guessing gendered pronouns when gender is ambiguous.{cohesion_visual}
+- **Split Bubbles:** A sentence often runs across consecutive bubbles. Read consecutive bubbles of one utterance as a single sentence, translate it naturally, then split clauses cleanly across their numbered slots (never merge slots or leave one empty) while keeping each bubble's pacing and reveals intact. Do not add ellipses, dashes, or colons at the break unless the source has them.
+- **Names & Honorifics:** Spell names and recurring terms the same way every time, following earlier pages and `<glossary>` when provided. Adapt or drop honorifics the way natural {output_language} would, conveying shifts in formality or intimacy through tone and forms of address, unless `<custom_instructions>` say otherwise.{furigana_rule}
 - **Conciseness:** Keep translations idiomatic and concise.
-- **Emphasis:** If the source text is visually emphasized (bold, slanted, etc.), mirror that emphasis using the STYLING GUIDE.
-- **Punctuation:** Replace ellipses (e.g., "…") with consecutive periods (e.g., "...") and full-width tildes ("～", "〜") with "~". Keep dashes and colons faithful to the source—do not add ellipses, dashes, or colons that the source does not have.
-- **Quotes:** Do not wrap the translated text in quotation marks unless they are explicitly present in the source text.
+- **Emphasis:** Bold or italic markers in a transcription show that the source lettering was heavier, slanted, or marked with emphasis dots (bouten); treat them as evidence of how the line is delivered and mirror that emphasis using the STYLING GUIDE.
+{punctuation_rule}
 - **Text Types:**
-  - **Spoken Dialogue/Internal Monologue:** Translate naturally, matching the character's personality.
-  - **Narration:** Translate neutrally without special styling.
-  - **Audible SFX:** Translate physical sounds (Giongo) as standard onomatopoeia.
-  - **Mimetic FX:** Translate atmospheric text (Gitaigo) or silent actions as descriptive verbs or adjectives. Do not add a period at the end.{do_like_osb_rule}
+  - **Spoken Dialogue, Narration, and In-World Signs/Labels/Screens:** Translate naturally, matching the speaker's personality or sign context.
+  - **Audible SFX (Giongo):** Localize into natural {output_language} onomatopoeia in `**bold**`{example("**THUD**, **CLANG**")}—never leave source sound effects romanized.
+  - **Mimetic FX (Gitaigo):** Localize silent states, moods, and actions as a short verb or adjective in `*italic*` with no final period{example("*stare*, *twitch*")}.{do_like_osb_rule}
+- **Custom Instructions:** If `<custom_instructions>` are provided in the request, follow them; they override the translation and styling rules where they conflict, while the output format still applies.
 {edge_cases}{previous_context_rule}
 """  # noqa
 
@@ -301,7 +364,21 @@ def _build_system_prompt_translation(
         page_clause = " and the full-page image" if full_page_context else ""
         ocr_correction_section = f"""
 ## OCR ERROR CORRECTION
-The transcriptions come from automatic OCR and may contain misread or dropped characters that leave a line nonsensical. When a line does not make sense as written, infer the intended text from the surrounding dialogue{page_clause} and translate that. Translate clean, sensible lines exactly as transcribed."""
+The transcriptions come from automatic OCR and may contain misread or dropped characters that leave a line nonsensical. When a real line of dialogue or SFX does not make sense as written, infer the intended text from the surrounding dialogue{page_clause} and translate that. If an item is plainly non-text artwork noise rather than a misread line, return `[OCR FAILED]`. Translate clean, sensible lines as transcribed."""
+
+    glossary_section = ""
+    if terminology_memory:
+        title_example = " (e.g. 妃 in 梨花妃)" if has_ruby else ""
+        glossary_section = f"""
+## GLOSSARY
+The request's `<glossary>` lists this series' established terms as `source -> translation`. Use each translation exactly whenever its source term appears in that role.
+
+After the numbered lines, list the recurring names and world-specific terms on this page that the glossary lacks: character names, titles and ranks, offices and institutions, places, and organizations. List only terms distinctive to this series' world; skip words with an ordinary dictionary translation, such as generic royal titles, family terms, and occupations, unless the word is a title attached to a character's name or a form of address used in place of one{title_example}, which gets its own entry. Honorifics are not titles. Write `{NEW_TERMS_MARKER}` on its own line, then one `source -> translation` line per term, or omit the block when there are none. Choose each translation in this order:
+1. **Official Names:** If you know the official {output_language} name this series uses for the term, use it.
+2. **Personal Names:** Romanize the reading the source gives, using the furigana when present. When that reading is a katakana approximation of a Chinese or Korean name, use that language's standard romanization of the characters (pinyin or Revised Romanization), taking the katakana only as a sign of which language's reading is meant{example("春花 (チュンファ) -> Chunhua, not Chunfa")}. Romanize Japanese names in Modified Hepburn without macrons (`Sato`, `Ryo`), unless the glossary already uses another scheme.
+3. **Titles, Ranks, Offices, Institutions, and Descriptive Places:** Translate the meaning into the term a professional {output_language} localization would use{example("内務府 -> Imperial Household Department")}, unless the series uses the word itself as a name.
+4. **Glossary Conventions:** Match the conventions the glossary already follows, such as its romanization scheme and how it renders comparable titles.
+Write each source as the bare term, without furigana, honorifics, or an attached title. A name with a title is two entries, one for the name and one for the title. Capitalize each translation as it would be mid-sentence."""
 
     shared_components = f"""
 ## ROLE
@@ -311,13 +388,25 @@ You are a professional manga localization translator and editor.
 Your goal is to produce natural-sounding, high-quality translations in {output_language} that are faithful to the original source's meaning, tone, and visual emphasis.
 
 ## STYLING GUIDE
-You must use the following markdown-style markers to convey emphasis:
-- `*italic*`: Used for onomatopoeias, thoughts, flashbacks, distant sounds, or dialogue mediated by a device (e.g., phone, radio).
+You must use the following markdown-style markers to convey emphasis:{casing_note}
+- `*italic*`: Used for thoughts, flashbacks, distant sounds, dialogue mediated by a device (e.g., phone, radio), or mimetic effects.
 - `**bold**`: Used for sound effects, shouting, timestamps, or individual emphatic words.
 - `***bold-italic***`: Used for extremely loud sounds or dialogue that also meets the criteria for italics (e.g., shouting over a radio).
 
-{core_rules}{ocr_correction_section}
+{core_rules}{ocr_correction_section}{glossary_section}
 """  # noqa
+
+    nothing_else = (
+        f"Besides the optional `{NEW_TERMS_MARKER}` block, do not include section headers, explanations, internal thoughts, or any extra formatting anywhere in your response."
+        if terminology_memory
+        else "Do not include section headers, explanations, internal thoughts, or any extra formatting anywhere in your response."
+    )
+    new_terms_example = ""
+    if terminology_memory:
+        if has_ruby:
+            new_terms_example = f"\n{NEW_TERMS_MARKER}\n梨花 -> Lihua\n妃 -> Consort"
+        else:
+            new_terms_example = f"\n{NEW_TERMS_MARKER}\n성진우 -> Sung Jinwoo"
 
     if mode == "one-step":
         output_schema = f"""
@@ -326,7 +415,7 @@ You must use the following markdown-style markers to convey emphasis:
 - The numbering must correspond to the input image order (1, 2, 3...).
 - For each item, provide both transcription and translation in the format:
   `<number>: <transcribed text> || <translated {output_language} text>`.
-- Do not include section headers, explanations, internal thoughts, or any extra formatting anywhere in your response.
+- {nothing_else}{new_terms_example}
 """
     elif mode == "two-step":
         output_schema = f"""
@@ -334,7 +423,7 @@ You must use the following markdown-style markers to convey emphasis:
 - You must return your response as a single numbered list with exactly one line per input text.
 - The numbering must correspond to the input order (1, 2, 3...).
 - The format must be `<number>: <translated {output_language} text>`.
-- Do not include section headers, explanations, internal thoughts, or any extra formatting anywhere in your response.
+- {nothing_else}{new_terms_example}
 """  # noqa
     else:
         raise ValueError(
@@ -1549,17 +1638,49 @@ def _format_previous_context_texts(
             lines.append(f"{idx}: {cleaned}")
         if not lines:
             continue
-        page_blocks.append(f"### Previous Page {page_index}\n" + "\n".join(lines))
+        pages_back = len(previous_context_texts) - page_index + 1
+        page_blocks.append(f"### Previous page, {pages_back} back\n" + "\n".join(lines))
 
     if not page_blocks:
         return ""
 
     return (
-        "\n## PREVIOUS PAGE TRANSCRIPTS\n"
-        "Listed oldest-to-newest. These are reference only — do not translate or renumber.\n"
+        "\n<previous_pages>\n"
+        "Reference only, oldest first. A line with `→` gives the source text and the "
+        "translation already used for it.\n"
         + "\n\n".join(page_blocks)
-        + "\n"
+        + "\n</previous_pages>\n"
     )
+
+
+def _record_glossary_terms(
+    path: str,
+    pairs: List[tuple[str, str]],
+    transcriptions: List[str],
+    debug: bool,
+) -> None:
+    if not pairs:
+        return
+    try:
+        added, rejected = record_new_terms(path, pairs, transcriptions)
+    except OSError as e:
+        log_message(
+            f"Warning: could not save terminology memory to {path}: {e}",
+            always_print=True,
+        )
+        return
+    if added:
+        log_message(
+            "Terminology memory added: "
+            + ", ".join(f"{src} -> {tr}" for src, tr in added),
+            always_print=True,
+        )
+    if rejected:
+        log_message(
+            "Terminology memory rejected (source not on page): "
+            + ", ".join(f"{src} -> {tr}" for src, tr in rejected),
+            verbose=debug,
+        )
 
 
 HARDCODED_VIETNAMESE_INSTRUCTIONS = """CHARACTER CONTEXT:
@@ -1650,18 +1771,33 @@ def _is_no_space_language(language: Optional[str]) -> bool:
     )
 
 
+_STANDALONE_ELLIPSIS_RE = re.compile(r"^(\*{0,3})(\.{2,})。?(\1)$")
+_LONG_ELLIPSIS_RE = re.compile(r"\.{4,}")
+
+
 def _normalize_translation_punctuation(text: str, output_language: str) -> str:
-    """Normalize CJK ellipsis and full-width tilde for non-CJK target fonts."""
+    """Normalize CJK ellipsis and full-width tilde for non-CJK target fonts.
+
+    Inline ellipses collapse to three periods; standalone silence bubbles keep
+    their multi-ellipsis length (snapped to multiples of three so a trailing
+    `。` from e.g. `……。` does not add a stray dot).
+    """
     if not text or text == "[OCR FAILED]" or text.startswith("["):
         return text
     if _is_no_space_language(output_language):
         return text
-    return (
+    normalized = (
         text.replace("…", "...")
         .replace("‥", "..")
         .replace("～", "~")
         .replace("〜", "~")
     )
+    standalone = _STANDALONE_ELLIPSIS_RE.match(normalized.strip())
+    if standalone:
+        marker, dots, _ = standalone.groups()
+        dot_count = (len(dots) // 3) * 3 if len(dots) >= 3 else len(dots)
+        return f"{marker}{'.' * dot_count}{marker}"
+    return _LONG_ELLIPSIS_RE.sub("...", normalized)
 
 
 def _get_effective_special_instructions(
@@ -1689,17 +1825,18 @@ def _format_special_instructions(config: TranslationConfig) -> str:
     """
     effective = _get_effective_special_instructions(config.output_language, config.special_instructions)
     if effective and effective.strip():
-        return f"""
-
-## SPECIAL INSTRUCTIONS
-{effective.strip()}
-"""
+        return (
+            "\n\n<custom_instructions>\n"
+            f"{effective.strip()}\n"
+            "</custom_instructions>\n"
+        )
     return ""
 
 
 def _build_rosetta_instruction(
     output_language: str,
     special_instructions: Optional[str] = None,
+    glossary_terms: Optional[Dict[str, str]] = None,
 ) -> str:
     """Build instruction prompt for YanoljaNEXT Rosetta translation models.
 
@@ -1714,18 +1851,21 @@ def _build_rosetta_instruction(
         f"Tone: Natural-sounding manga localization"
     )
 
+    glossary_lines = []
     if special_instructions and special_instructions.strip():
-        glossary_lines = []
         for line in special_instructions.strip().splitlines():
             line = line.strip()
             if line:
                 entry = line if line.startswith("- ") else f"- {line}"
                 glossary_lines.append(entry)
-        if glossary_lines:
-            instruction += "\nGlossary:\n" + "\n".join(glossary_lines)
+    for src, tr in (glossary_terms or {}).items():
+        glossary_lines.append(f"- {src} -> {tr}")
+    if glossary_lines:
+        instruction += "\nGlossary:\n" + "\n".join(glossary_lines)
 
     instruction += (
         "\nOutput format: JSON\n"
+        'Leave any "[OCR FAILED]" value unchanged.\n'
         "Provide the final translation immediately without any other text."
     )
     return instruction
@@ -2065,6 +2205,8 @@ def _run_two_step_translation(
     ocr_texts_output: Optional[List[str]],
     debug: bool,
     cache_key: Optional[str] = None,
+    glossary_path: Optional[str] = None,
+    glossary_terms: Optional[Dict[str, str]] = None,
 ) -> List[str]:
     special_instructions_section = _format_special_instructions(config)
 
@@ -2132,11 +2274,10 @@ Apply your OCR transcription rules to each image provided.{special_instructions_
         else:
             formatted_texts.append(text)
 
-    ocr_input_section = """
-## INPUT DATA
-"""
-    for i, text in enumerate(formatted_texts):
-        ocr_input_section += f"{i + 1}: {text}\n"
+    ocr_input_lines = "\n".join(
+        f"{i + 1}: {text}" for i, text in enumerate(formatted_texts)
+    )
+    ocr_input_section = f"\n<input_data>\n{ocr_input_lines}\n</input_data>\n"
 
     full_page_context = (
         "A full-page image is also provided for visual and narrative context."
@@ -2166,8 +2307,7 @@ You have been provided with a list of {total_elements} transcribed text segments
 {ocr_input_section}
 
 ## TASK
-Apply your translation and styling rules to the text in the `## INPUT DATA` section. 
-The target language is {output_language}. Use the appropriate translation approach for each text type.{special_instructions_section}
+Translate all {total_elements} items in `<input_data>` into {output_language}. Use the appropriate translation approach for each text type.{special_instructions_section}
 """  # noqa
 
     translation_parts = []
@@ -2211,6 +2351,7 @@ The target language is {output_language}. Use the appropriate translation approa
         translation_system = _build_rosetta_instruction(
             output_language,
             _get_effective_special_instructions(output_language, config.special_instructions),
+            glossary_terms=glossary_terms,
         )
         translation_prompt = _build_rosetta_source_prompt(formatted_texts)
         translation_parts = []  # text-only model, no image parts
@@ -2238,6 +2379,8 @@ The target language is {output_language}. Use the appropriate translation approa
             previous_context_text_count=previous_context_text_count,
             ocr_correction=getattr(config, "ocr_correction", True),
             enable_do_like_osb=getattr(config, "enable_do_like_osb", False),
+            input_language=input_language,
+            terminology_memory=bool(glossary_path),
         )
     try:
         translation_response_text = _call_llm_endpoint(
@@ -2252,6 +2395,12 @@ The target language is {output_language}. Use the appropriate translation approa
         if ocr_texts_output is not None:
             ocr_texts_output.extend(extracted_texts)
         raise
+    new_terms: List[tuple[str, str]] = []
+    if glossary_path and not (use_rosetta or use_hy_mt2):
+        translation_response_text, new_terms = split_new_terms(
+            translation_response_text
+        )
+        _record_glossary_terms(glossary_path, new_terms, extracted_texts, debug)
     if use_rosetta or use_hy_mt2:
         final_translations = _parse_rosetta_response(
             translation_response_text,
@@ -2298,7 +2447,10 @@ The target language is {output_language}. Use the appropriate translation approa
     if cache_key:
         cache = get_cache()
         cache.set_translation(
-            cache_key, combined_results, ocr_texts=extracted_texts
+            cache_key,
+            combined_results,
+            ocr_texts=extracted_texts,
+            new_terms=new_terms,
         )
     if ocr_texts_output is not None:
         ocr_texts_output.extend(extracted_texts)
@@ -2374,6 +2526,11 @@ def call_translation_api_batch(
         cleaned_previous_texts = cleaned_previous_texts[-configured_text_count:]
     previous_context_text_count = len(cleaned_previous_texts)
     previous_text_section = _format_previous_context_texts(cleaned_previous_texts)
+    glossary_path = (
+        config.terminology_memory_path if config.terminology_memory else None
+    )
+    glossary_terms = load_terms(glossary_path) if glossary_path else {}
+    previous_text_section += format_glossary_section(glossary_terms)
 
     # Include conditional bubble hints
     total_elements = len(images_b64)
@@ -2395,7 +2552,7 @@ def call_translation_api_batch(
     if osb_indices:
         osb_list_str = ", ".join(map(str, osb_indices))
         hints.append(
-            f"Items [{osb_list_str}] contain sound effects, mimetic effects, narration, or internal monologues."
+            f"Items [{osb_list_str}] contain sound effects, mimetic effects, signs/labels, narration, or internal monologues."
         )
 
     context_hints = ""
@@ -2413,6 +2570,13 @@ def call_translation_api_batch(
     cached_translation, cached_ocr_texts = cache.get_translation(cache_key)
     if cached_translation is not None:
         log_message("  - Using cached translation", verbose=debug)
+        if glossary_path:
+            _record_glossary_terms(
+                glossary_path,
+                cache.get_translation_terms(cache_key),
+                cached_ocr_texts or [],
+                debug,
+            )
         if ocr_texts_output is not None and cached_ocr_texts is not None:
             ocr_texts_output.extend(cached_ocr_texts)
         return cached_translation
@@ -2483,6 +2647,8 @@ def call_translation_api_batch(
                 ocr_texts_output=ocr_texts_output,
                 debug=debug,
                 cache_key=cache_key,
+                glossary_path=glossary_path,
+                glossary_terms=glossary_terms,
             )
 
         elif translation_mode == "one-step":
@@ -2525,10 +2691,13 @@ For each image, you must perform two steps:
                 previous_context_image_count=previous_context_image_count,
                 previous_context_text_count=previous_context_text_count,
                 enable_do_like_osb=getattr(config, "enable_do_like_osb", False),
+                input_language=input_language,
+                terminology_memory=bool(glossary_path),
             )
 
             one_step_failed = False
             raw_lines = None
+            new_terms: List[tuple[str, str]] = []
             try:
                 response_text = _call_llm_endpoint(
                     config,
@@ -2538,6 +2707,8 @@ For each image, you must perform two steps:
                     system_prompt=one_step_system,
                     prompt_cache_key=session_prompt_cache_key,
                 )
+                if glossary_path:
+                    response_text, new_terms = split_new_terms(response_text)
 
                 # Parse one-step format ("Original || Translated")
                 raw_lines = _parse_llm_response_unified(
@@ -2610,6 +2781,8 @@ For each image, you must perform two steps:
                     ocr_texts_output=ocr_texts_output,
                     debug=debug,
                     cache_key=cache_key,
+                    glossary_path=glossary_path,
+                    glossary_terms=glossary_terms,
                 )
 
             translations = []
@@ -2658,7 +2831,14 @@ For each image, you must perform two steps:
                 _normalize_translation_punctuation(t, output_language)
                 for t in translations
             ]
-            cache.set_translation(cache_key, translations, ocr_texts=ocr_texts)
+            if glossary_path and new_terms:
+                _record_glossary_terms(glossary_path, new_terms, ocr_texts, debug)
+            cache.set_translation(
+                cache_key,
+                translations,
+                ocr_texts=ocr_texts,
+                new_terms=new_terms,
+            )
             if ocr_texts_output is not None:
                 ocr_texts_output.extend(ocr_texts)
             return translations
