@@ -41,7 +41,8 @@ class UICleaningSettings:
     thresholding_value: int = 200
     use_otsu_threshold: bool = False
     roi_shrink_px: int = 5
-    inpaint_colored_bubbles: bool = False
+    inpaint_colored_bubbles: bool = True
+    text_segmentation: bool = True
 
 
 @dataclass
@@ -90,14 +91,16 @@ class UITranslationLLMSettings:
     osb_min_side_pixels: int = 128
     special_instructions: Optional[str] = None
     ocr_method: str = "LLM"  # "LLM", "manga-ocr", or "paddleocr-vl-1.6"
+    enable_do_like_osb: bool = False
 
 
 @dataclass
 class UIRenderingSettings:
     """UI state for rendering settings."""
 
-    max_font_size: int = 16
+    max_font_size: int = 32
     min_font_size: int = 8
+    auto_font_size: bool = True
     line_spacing_mult: float = 1.0
     use_subpixel_rendering: bool = True
     font_hinting: str = "none"
@@ -162,6 +165,9 @@ class UIOutsideTextSettings:
     flux_upscale_small_crops: bool = True
     flux_group_regions: bool = False
     flux_residual_diff_threshold: float = 0.15
+    flux_preserve_art: bool = True
+    osb_recover_missed_text: bool = False
+    osb_glyph_hue_min_share: float = 0.6
     osb_confidence: float = 0.5
     osb_text_free_only: bool = False
     osb_font_dir: str = ""  # Empty = use main font
@@ -255,6 +261,9 @@ class UIConfigState:
     batch_previous_context_image_count: int = 0
     batch_previous_context_text_count: int = 3
     batch_chat_chunk_size: int = 10
+    batch_chat_model: str = "gemini-3.8-flash"
+    batch_chat_thinking_level: str = "minimal"
+    batch_chat_skip_bubble_sfx: bool = False
 
     def to_save_dict(self) -> Dict[str, Any]:
         """Converts the UI state into a dictionary suitable for saving to config.json."""
@@ -272,6 +281,7 @@ class UIConfigState:
             "use_otsu_threshold": self.cleaning.use_otsu_threshold,
             "roi_shrink_px": self.cleaning.roi_shrink_px,
             "inpaint_colored_bubbles": self.cleaning.inpaint_colored_bubbles,
+            "text_segmentation": self.cleaning.text_segmentation,
             "provider": self.provider_settings.provider,
             "google_api_key": self.provider_settings.google_api_key,
             "openai_api_key": self.provider_settings.openai_api_key,
@@ -302,6 +312,7 @@ class UIConfigState:
             "ocr_method": self.llm_settings.ocr_method,
             "send_full_page_context": self.llm_settings.send_full_page_context,
             "whiteout_conjoined_bubbles": self.llm_settings.whiteout_conjoined_bubbles,
+            "enable_do_like_osb": self.llm_settings.enable_do_like_osb,
             "upscale_method": self.llm_settings.upscale_method,
             "bubble_min_side_pixels": self.llm_settings.bubble_min_side_pixels,
             "context_image_max_side_pixels": self.llm_settings.context_image_max_side_pixels,
@@ -311,6 +322,7 @@ class UIConfigState:
             "font_pack": self.font_pack,
             "max_font_size": self.rendering.max_font_size,
             "min_font_size": self.rendering.min_font_size,
+            "auto_font_size": self.rendering.auto_font_size,
             "line_spacing_mult": self.rendering.line_spacing_mult,
             "use_subpixel_rendering": self.rendering.use_subpixel_rendering,
             "font_hinting": self.rendering.font_hinting,
@@ -351,6 +363,9 @@ class UIConfigState:
             "outside_text_flux_upscale_small_crops": self.outside_text.flux_upscale_small_crops,
             "outside_text_flux_group_regions": self.outside_text.flux_group_regions,
             "outside_text_flux_residual_diff_threshold": self.outside_text.flux_residual_diff_threshold,
+            "outside_text_flux_preserve_art": self.outside_text.flux_preserve_art,
+            "outside_text_osb_recover_missed_text": self.outside_text.osb_recover_missed_text,
+            "outside_text_osb_glyph_hue_min_share": self.outside_text.osb_glyph_hue_min_share,
             "outside_text_osb_confidence": self.outside_text.osb_confidence,
             "outside_text_osb_text_free_only": self.outside_text.osb_text_free_only,
             "outside_text_enable_page_number_filtering": self.outside_text.enable_page_number_filtering,
@@ -425,6 +440,9 @@ class UIConfigState:
             ),
             "batch_previous_context_text_count": self.batch_previous_context_text_count,
             "batch_chat_chunk_size": int(self.batch_chat_chunk_size),
+            "batch_chat_model": str(self.batch_chat_model),
+            "batch_chat_thinking_level": str(self.batch_chat_thinking_level),
+            "batch_chat_skip_bubble_sfx": bool(self.batch_chat_skip_bubble_sfx),
         }
         return data
 
@@ -478,7 +496,11 @@ class UIConfigState:
                 ),
                 inpaint_colored_bubbles=data.get(
                     "inpaint_colored_bubbles",
-                    defaults.get("inpaint_colored_bubbles", False),
+                    defaults.get("inpaint_colored_bubbles", True),
+                ),
+                text_segmentation=data.get(
+                    "text_segmentation",
+                    defaults.get("text_segmentation", True),
                 ),
             ),
             outside_text=UIOutsideTextSettings(
@@ -568,6 +590,18 @@ class UIConfigState:
                 flux_group_regions=data.get("outside_text_flux_group_regions", False),
                 flux_residual_diff_threshold=data.get(
                     "outside_text_flux_residual_diff_threshold", 0.15
+                ),
+                flux_preserve_art=data.get(
+                    "outside_text_flux_preserve_art",
+                    defaults.get("outside_text_flux_preserve_art", True),
+                ),
+                osb_recover_missed_text=data.get(
+                    "outside_text_osb_recover_missed_text",
+                    defaults.get("outside_text_osb_recover_missed_text", False),
+                ),
+                osb_glyph_hue_min_share=data.get(
+                    "outside_text_osb_glyph_hue_min_share",
+                    defaults.get("outside_text_osb_glyph_hue_min_share", 0.6),
                 ),
                 osb_confidence=data.get("outside_text_osb_confidence", 0.5),
                 osb_text_free_only=data.get("outside_text_osb_text_free_only", False),
@@ -689,6 +723,9 @@ class UIConfigState:
                 ),
                 send_full_page_context=data.get("send_full_page_context", True),
                 whiteout_conjoined_bubbles=data.get("whiteout_conjoined_bubbles", True),
+                enable_do_like_osb=data.get(
+                    "enable_do_like_osb", defaults.get("enable_do_like_osb", False)
+                ),
                 upscale_method=data.get(
                     "upscale_method", defaults.get("upscale_method", "model_lite")
                 ),
@@ -702,6 +739,9 @@ class UIConfigState:
             rendering=UIRenderingSettings(
                 max_font_size=data.get("max_font_size", defaults["max_font_size"]),
                 min_font_size=data.get("min_font_size", defaults["min_font_size"]),
+                auto_font_size=data.get(
+                    "auto_font_size", defaults.get("auto_font_size", True)
+                ),
                 line_spacing_mult=data.get(
                     "line_spacing_mult", defaults["line_spacing_mult"]
                 ),
@@ -842,6 +882,15 @@ class UIConfigState:
             batch_chat_chunk_size=int(
                 data.get("batch_chat_chunk_size", 10)
             ),
+            batch_chat_model=str(
+                data.get("batch_chat_model", "gemini-3.8-flash")
+            ),
+            batch_chat_thinking_level=str(
+                data.get("batch_chat_thinking_level", "minimal")
+            ),
+            batch_chat_skip_bubble_sfx=bool(
+                data.get("batch_chat_skip_bubble_sfx", False)
+            ),
         )
 
 
@@ -879,6 +928,7 @@ def map_ui_to_backend_config(
         use_otsu_threshold=ui_state.cleaning.use_otsu_threshold,
         roi_shrink_px=ui_state.cleaning.roi_shrink_px,
         inpaint_colored_bubbles=ui_state.cleaning.inpaint_colored_bubbles,
+        text_segmentation=ui_state.cleaning.text_segmentation,
     )
 
     translation_cfg = TranslationConfig(
@@ -939,6 +989,7 @@ def map_ui_to_backend_config(
         ),
         osb_min_side_pixels=ui_state.llm_settings.osb_min_side_pixels,
         special_instructions=ui_state.llm_settings.special_instructions,
+        enable_do_like_osb=ui_state.llm_settings.enable_do_like_osb,
         reasoning_effort=ui_state.general.reasoning_effort,
         effort=ui_state.general.effort,
         verbosity=ui_state.general.verbosity,
@@ -948,6 +999,7 @@ def map_ui_to_backend_config(
         font_dir=str(font_dir_path),
         max_font_size=ui_state.rendering.max_font_size,
         min_font_size=ui_state.rendering.min_font_size,
+        auto_font_size=ui_state.rendering.auto_font_size,
         line_spacing_mult=ui_state.rendering.line_spacing_mult,
         use_subpixel_rendering=ui_state.rendering.use_subpixel_rendering,
         font_hinting=ui_state.rendering.font_hinting,
@@ -1012,6 +1064,9 @@ def map_ui_to_backend_config(
         flux_upscale_small_crops=ui_state.outside_text.flux_upscale_small_crops,
         flux_group_regions=ui_state.outside_text.flux_group_regions,
         flux_residual_diff_threshold=ui_state.outside_text.flux_residual_diff_threshold,
+        flux_preserve_art=ui_state.outside_text.flux_preserve_art,
+        osb_recover_missed_text=ui_state.outside_text.osb_recover_missed_text,
+        osb_glyph_hue_min_share=ui_state.outside_text.osb_glyph_hue_min_share,
         osb_confidence=ui_state.outside_text.osb_confidence,
         osb_text_free_only=ui_state.outside_text.osb_text_free_only,
         osb_font_dir=str(osb_font_path) if osb_font_path else None,

@@ -68,6 +68,22 @@ def _flux_backend_choices(method: str):
             ("SDNQ", "sdnq"),
             ("Nunchaku (CUDA)", "nunchaku"),
         ]
+    if method in ("flux3_klein", "qwen_image_2_1_turbo"):
+        return [
+            ("sd.cpp", "sdcpp"),
+            ("SDNQ", "sdnq"),
+        ]
+    if method == "fibo2_edit_turbo":
+        return [
+            ("sd.cpp", "sdcpp"),
+        ]
+    if method in ("lama_manga", "opencv", "none"):
+        return [
+            ("sd.cpp", "sdcpp"),
+            ("SDNQ", "sdnq"),
+            ("Cloudflare Workers AI", "cloudflare"),
+            ("Remote Colab (T4 GPU)", "remote_colab"),
+        ]
     return [
         ("SDNQ", "sdnq"),
         ("Cloudflare Workers AI", "cloudflare"),
@@ -76,8 +92,12 @@ def _flux_backend_choices(method: str):
 
 
 _INPAINTING_METHOD_CHOICES_LOCAL = [
-    ("Flux.2 Klein 9B", "flux_klein_9b"),
+    ("LaMa Manga (<0.5GB VRAM, Fast)", "lama_manga"),
+    ("Flux.3 Image Klein", "flux3_klein"),
     ("Flux.2 Klein 4B", "flux_klein_4b"),
+    ("Flux.2 Klein 9B", "flux_klein_9b"),
+    ("Fibo 2.0 Edit Turbo", "fibo2_edit_turbo"),
+    ("Qwen-Image 2.1 Turbo", "qwen_image_2_1_turbo"),
     ("Flux.1 Kontext (12B)", "flux_kontext"),
     ("OpenCV", "opencv"),
     ("None (text background)", "none"),
@@ -143,6 +163,7 @@ def _build_ui_state_from_args(args: tuple, is_batch: bool) -> UIConfigState:
         use_otsu_threshold,
         inpaint_colored_bubbles,
         roi_shrink_px,
+        text_segmentation,
         provider_selector,
         google_api_key,
         openai_api_key,
@@ -173,6 +194,7 @@ def _build_ui_state_from_args(args: tuple, is_batch: bool) -> UIConfigState:
         font_dropdown,
         max_font_size,
         min_font_size,
+        auto_font_size,
         line_spacing_mult,
         use_subpixel_rendering,
         font_hinting,
@@ -195,6 +217,7 @@ def _build_ui_state_from_args(args: tuple, is_batch: bool) -> UIConfigState:
         verbosity_val,
         send_full_page_context_val,
         whiteout_conjoined_bubbles_val,
+        enable_do_like_osb_val,
         upscale_method_val,
         bubble_min_side_pixels_val,
         context_image_max_side_pixels_val,
@@ -226,8 +249,10 @@ def _build_ui_state_from_args(args: tuple, is_batch: bool) -> UIConfigState:
         outside_text_flux_upscale_small_crops_val,
         outside_text_flux_group_regions_val,
         outside_text_flux_residual_diff_threshold_val,
+        outside_text_flux_preserve_art_val,
         outside_text_osb_confidence_val,
         outside_text_osb_text_free_only_val,
+        outside_text_osb_recover_missed_text_val,
         outside_text_min_area_ignore_ratio_percent_val,
         outside_text_enable_page_number_filtering_val,
         outside_text_page_filter_margin_threshold_val,
@@ -305,6 +330,7 @@ def _build_ui_state_from_args(args: tuple, is_batch: bool) -> UIConfigState:
             use_otsu_threshold=use_otsu_threshold,
             roi_shrink_px=int(roi_shrink_px),
             inpaint_colored_bubbles=inpaint_colored_bubbles,
+            text_segmentation=bool(text_segmentation),
         ),
         outside_text=UIOutsideTextSettings(
             enabled=outside_text_enabled_val,
@@ -335,8 +361,10 @@ def _build_ui_state_from_args(args: tuple, is_batch: bool) -> UIConfigState:
             flux_residual_diff_threshold=float(
                 outside_text_flux_residual_diff_threshold_val
             ),
+            flux_preserve_art=bool(outside_text_flux_preserve_art_val),
             osb_confidence=float(outside_text_osb_confidence_val),
             osb_text_free_only=bool(outside_text_osb_text_free_only_val),
+            osb_recover_missed_text=bool(outside_text_osb_recover_missed_text_val),
             min_area_ignore_ratio=float(outside_text_min_area_ignore_ratio_percent_val)
             / 100.0,
             enable_page_number_filtering=outside_text_enable_page_number_filtering_val,
@@ -421,6 +449,7 @@ def _build_ui_state_from_args(args: tuple, is_batch: bool) -> UIConfigState:
             ocr_method=ocr_method_val,
             send_full_page_context=send_full_page_context_val,
             whiteout_conjoined_bubbles=whiteout_conjoined_bubbles_val,
+            enable_do_like_osb=bool(enable_do_like_osb_val),
             upscale_method=upscale_method_val,
             bubble_min_side_pixels=bubble_min_side_pixels_val,
             context_image_max_side_pixels=context_image_max_side_pixels_val,
@@ -430,6 +459,7 @@ def _build_ui_state_from_args(args: tuple, is_batch: bool) -> UIConfigState:
         rendering=UIRenderingSettings(
             max_font_size=max_font_size,
             min_font_size=min_font_size,
+            auto_font_size=bool(auto_font_size),
             line_spacing_mult=line_spacing_mult,
             use_subpixel_rendering=use_subpixel_rendering,
             font_hinting=font_hinting,
@@ -894,6 +924,53 @@ def _format_batch_success_message(
     return "".join(msg_parts)
 
 
+def _sync_gist_if_enabled(ui_state: UIConfigState, backend_config: Any) -> None:
+    """Auto-sync remote cluster URLs from GitHub Gist if enabled and trigger preflight check."""
+    is_remote_colab = (
+        getattr(ui_state.outside_text, "flux_backend", None) == "remote_colab"
+        and (
+            ui_state.outside_text.enabled
+            or getattr(ui_state.cleaning, "inpaint_colored_bubbles", False)
+        )
+    )
+    if not is_remote_colab:
+        return
+
+    if getattr(ui_state.outside_text, "gist_sync_enabled", False) and getattr(
+        ui_state.outside_text, "gist_id", ""
+    ):
+        try:
+            from core.services.gist_sync import fetch_gist_cloudflare_url
+            ok, g_urls, _ = fetch_gist_cloudflare_url(
+                ui_state.outside_text.gist_id,
+                ui_state.outside_text.gist_github_token,
+                timeout=5.0,
+            )
+            if ok and g_urls:
+                from core.image.remote_client import (
+                    merge_cluster_urls,
+                    set_runtime_gist_urls,
+                )
+                from core.image.cluster_renderer import parse_cluster_urls
+                parsed_g_urls = parse_cluster_urls(g_urls)
+                set_runtime_gist_urls(parsed_g_urls)
+                merged = merge_cluster_urls(
+                    backend_config.outside_text.colab_server_url, g_urls
+                )
+                backend_config.outside_text.colab_server_url = "\n".join(merged)
+        except Exception:
+            pass
+
+    try:
+        from core.image.remote_client import RemoteClientManager
+        if backend_config.outside_text.colab_server_url:
+            RemoteClientManager.trigger_background_preflight(
+                backend_config.outside_text.colab_server_url
+            )
+    except Exception:
+        pass
+
+
 def handle_translate_click(
     *args: Any,
     models_dir: Path,
@@ -931,31 +1008,7 @@ def handle_translate_click(
             is_batch=False,
         )
 
-        if (
-            ui_state.outside_text.enabled
-            and getattr(ui_state.outside_text, "flux_backend", None) == "remote_colab"
-            and getattr(ui_state.outside_text, "colab_server_url", None)
-        ):
-            try:
-                from core.image.remote_client import RemoteClientManager
-                if getattr(ui_state.outside_text, "gist_sync_enabled", False) and getattr(ui_state.outside_text, "gist_id", ""):
-                    try:
-                        from core.services.gist_sync import fetch_gist_cloudflare_url
-                        ok, g_urls, _ = fetch_gist_cloudflare_url(
-                            ui_state.outside_text.gist_id,
-                            ui_state.outside_text.gist_github_token,
-                            timeout=3.0,
-                        )
-                        if ok and g_urls:
-                            from core.image.remote_client import set_runtime_gist_urls, merge_cluster_urls
-                            set_runtime_gist_urls(g_urls.splitlines())
-                            merged = merge_cluster_urls(backend_config.outside_text.colab_server_url, g_urls)
-                            backend_config.outside_text.colab_server_url = "\n".join(merged)
-                    except Exception:
-                        pass
-                RemoteClientManager.trigger_background_preflight(backend_config.outside_text.colab_server_url)
-            except Exception:
-                pass
+        _sync_gist_if_enabled(ui_state, backend_config)
         
         # Check mismatch for manual txt
         if manual_txt_val and isinstance(manual_txt_val, str) and manual_txt_val.strip() and backend_config.translation.manual_json_translation:
@@ -1169,31 +1222,7 @@ def handle_batch_click(
         )
         selected_font_pack_name = ui_state.batch_font_pack
 
-        if (
-            ui_state.outside_text.enabled
-            and getattr(ui_state.outside_text, "flux_backend", None) == "remote_colab"
-            and getattr(ui_state.outside_text, "colab_server_url", None)
-        ):
-            if getattr(ui_state.outside_text, "gist_sync_enabled", False) and getattr(ui_state.outside_text, "gist_id", ""):
-                try:
-                    from core.services.gist_sync import fetch_gist_cloudflare_url
-                    ok, g_urls, _ = fetch_gist_cloudflare_url(
-                        ui_state.outside_text.gist_id,
-                        ui_state.outside_text.gist_github_token,
-                        timeout=3.0,
-                    )
-                    if ok and g_urls:
-                        from core.image.remote_client import set_runtime_gist_urls, merge_cluster_urls
-                        set_runtime_gist_urls(g_urls.splitlines())
-                        merged = merge_cluster_urls(backend_config.outside_text.colab_server_url, g_urls)
-                        backend_config.outside_text.colab_server_url = "\n".join(merged)
-                except Exception:
-                    pass
-            try:
-                from core.image.remote_client import RemoteClientManager
-                RemoteClientManager.trigger_background_preflight(backend_config.outside_text.colab_server_url)
-            except Exception:
-                pass
+        _sync_gist_if_enabled(ui_state, backend_config)
 
         parsed_batch_translations: Optional[Dict[str, str]] = None
         if batch_manual_txt_val and isinstance(batch_manual_txt_val, str) and batch_manual_txt_val.strip() and backend_config.translation.manual_json_translation:
@@ -1406,6 +1435,7 @@ def handle_save_config_click(*args: Any) -> str:
         otsu,
         inpaint_colored_bubbles,
         roi_shrink_px,
+        text_segmentation_val,
         prov,
         gem_key,
         oai_key,
@@ -1432,6 +1462,7 @@ def handle_save_config_click(*args: Any) -> str:
         ocr_method_val,
         max_fs,
         min_fs,
+        auto_fs,
         ls,
         subpix,
         hint,
@@ -1460,6 +1491,7 @@ def handle_save_config_click(*args: Any) -> str:
         verbosity_val,
         send_full_page_context_val,
         whiteout_conjoined_bubbles_val,
+        enable_do_like_osb_val,
         upscale_method_val,
         bubble_min_side_pixels_val,
         context_image_max_side_pixels_val,
@@ -1493,8 +1525,10 @@ def handle_save_config_click(*args: Any) -> str:
         outside_text_flux_upscale_small_crops_val,
         outside_text_flux_group_regions_val,
         outside_text_flux_residual_diff_threshold_val,
+        outside_text_flux_preserve_art_val,
         outside_text_osb_confidence_val,
         outside_text_osb_text_free_only_val,
+        outside_text_osb_recover_missed_text_val,
         outside_text_min_area_ignore_ratio_percent_val,
         outside_text_enable_page_number_filtering_val,
         outside_text_page_filter_margin_threshold_val,
@@ -1532,6 +1566,8 @@ def handle_save_config_click(*args: Any) -> str:
         batch_previous_context_text_count_val,
         manual_json_translation_val,
         batch_chat_chunk_size_val,
+        batch_chat_model_val,
+        batch_chat_thinking_level_val,
         outside_text_gist_sync_enabled_val,
         outside_text_gist_id_val,
         outside_text_gist_github_token_val,
@@ -1557,6 +1593,7 @@ def handle_save_config_click(*args: Any) -> str:
             use_otsu_threshold=otsu,
             inpaint_colored_bubbles=inpaint_colored_bubbles,
             roi_shrink_px=int(max(0, min(8, roi_shrink_px))),
+            text_segmentation=bool(text_segmentation_val),
         ),
         outside_text=UIOutsideTextSettings(
             enabled=outside_text_enabled_val,
@@ -1583,8 +1620,10 @@ def handle_save_config_click(*args: Any) -> str:
             flux_residual_diff_threshold=float(
                 outside_text_flux_residual_diff_threshold_val
             ),
+            flux_preserve_art=bool(outside_text_flux_preserve_art_val),
             osb_confidence=float(outside_text_osb_confidence_val),
             osb_text_free_only=bool(outside_text_osb_text_free_only_val),
+            osb_recover_missed_text=bool(outside_text_osb_recover_missed_text_val),
             min_area_ignore_ratio=float(outside_text_min_area_ignore_ratio_percent_val)
             / 100.0,
             enable_page_number_filtering=outside_text_enable_page_number_filtering_val,
@@ -1665,6 +1704,7 @@ def handle_save_config_click(*args: Any) -> str:
             ocr_method=ocr_method_val,
             send_full_page_context=send_full_page_context_val,
             whiteout_conjoined_bubbles=whiteout_conjoined_bubbles_val,
+            enable_do_like_osb=bool(enable_do_like_osb_val),
             upscale_method=upscale_method_val,
             bubble_min_side_pixels=bubble_min_side_pixels_val,
             context_image_max_side_pixels=context_image_max_side_pixels_val,
@@ -1674,6 +1714,7 @@ def handle_save_config_click(*args: Any) -> str:
         rendering=UIRenderingSettings(
             max_font_size=max_fs,
             min_font_size=min_fs,
+            auto_font_size=bool(auto_fs),
             line_spacing_mult=ls,
             use_subpixel_rendering=subpix,
             font_hinting=hint,
@@ -1731,6 +1772,8 @@ def handle_save_config_click(*args: Any) -> str:
         batch_previous_context_image_count=int(batch_previous_context_image_count_val),
         batch_previous_context_text_count=int(batch_previous_context_text_count_val),
         batch_chat_chunk_size=int(batch_chat_chunk_size_val if batch_chat_chunk_size_val is not None else 10),
+        batch_chat_model=str(batch_chat_model_val or "gemini-3.8-flash"),
+        batch_chat_thinking_level=str(batch_chat_thinking_level_val or "minimal"),
     )
 
     extra_saved = []
@@ -1985,6 +2028,7 @@ def handle_reset_defaults_click(fonts_base_dir: Path) -> List[gr.update]:
         default_ui_state.cleaning.use_otsu_threshold,
         default_ui_state.cleaning.inpaint_colored_bubbles,
         default_ui_state.cleaning.roi_shrink_px,
+        default_ui_state.cleaning.text_segmentation,
         gr.update(value=default_provider),
         gr.update(
             value=get_masked_google_keys(),
@@ -2075,6 +2119,7 @@ def handle_reset_defaults_click(fonts_base_dir: Path) -> List[gr.update]:
         gr.update(value=default_ui_state.llm_settings.ocr_method),
         default_ui_state.rendering.max_font_size,
         default_ui_state.rendering.min_font_size,
+        default_ui_state.rendering.auto_font_size,
         default_ui_state.rendering.line_spacing_mult,
         default_ui_state.rendering.use_subpixel_rendering,
         default_ui_state.rendering.font_hinting,
@@ -2124,6 +2169,7 @@ def handle_reset_defaults_click(fonts_base_dir: Path) -> List[gr.update]:
         "Settings reset to defaults (API keys preserved).",
         gr.update(value=default_ui_state.llm_settings.send_full_page_context),
         gr.update(value=default_ui_state.llm_settings.whiteout_conjoined_bubbles),
+        gr.update(value=default_ui_state.llm_settings.enable_do_like_osb),
         gr.update(value=default_ui_state.llm_settings.upscale_method),
         default_ui_state.llm_settings.bubble_min_side_pixels,
         default_ui_state.llm_settings.context_image_max_side_pixels,
@@ -2187,8 +2233,10 @@ def handle_reset_defaults_click(fonts_base_dir: Path) -> List[gr.update]:
         default_ui_state.outside_text.flux_upscale_small_crops,
         default_ui_state.outside_text.flux_group_regions,
         default_ui_state.outside_text.flux_residual_diff_threshold,
+        default_ui_state.outside_text.flux_preserve_art,
         default_ui_state.outside_text.osb_confidence,
         default_ui_state.outside_text.osb_text_free_only,
+        default_ui_state.outside_text.osb_recover_missed_text,
         default_ui_state.outside_text.min_area_ignore_ratio * 100.0,
         gr.update(value=default_ui_state.outside_text.enable_page_number_filtering),
         gr.update(
@@ -3024,7 +3072,14 @@ def handle_input_image_change(image_path: Any) -> Any:
 
 
 # --- Batch Interactive Gemini Chat Handlers ---
-from core.services.gemini_session_manager import GeminiChatSession, AVAILABLE_CHAT_MODELS
+import concurrent.futures
+from core.services.gemini_session_manager import (
+    GeminiChatSession,
+    AVAILABLE_CHAT_MODELS,
+    send_stateless_llm_message,
+    is_valid_translation_output,
+    is_translation_intent,
+)
 from core.services.batch_translation_parser import (
     parse_chat_response_to_batch_manual,
     parse_and_validate_batch_manual,
@@ -3097,25 +3152,57 @@ def get_batch_gemini_session() -> GeminiChatSession:
         or os.environ.get("GOOGLE_API_KEY")
         or ""
     )
+    enable_dosb = bool(settings.get("enable_do_like_osb", False))
+    skip_bubble_sfx = bool(settings.get("batch_chat_skip_bubble_sfx", False))
+    saved_model = settings.get("batch_chat_model", "gemini-3.8-flash")
+    saved_thinking = settings.get("batch_chat_thinking_level", "minimal")
     if not BATCH_GEMINI_SESSION:
-        BATCH_GEMINI_SESSION = GeminiChatSession(fallback_api_key=api_key)
+        BATCH_GEMINI_SESSION = GeminiChatSession(
+            model_name=saved_model,
+            thinking_level=saved_thinking,
+            fallback_api_key=api_key,
+            enable_do_like_osb=enable_dosb,
+            skip_bubble_sfx=skip_bubble_sfx,
+        )
     else:
         BATCH_GEMINI_SESSION.reload_keys(fallback_key=api_key)
+        BATCH_GEMINI_SESSION.set_options(
+            enable_do_like_osb=enable_dosb,
+            skip_bubble_sfx=skip_bubble_sfx,
+        )
     return BATCH_GEMINI_SESSION
 
 
 def handle_batch_chat_model_change(selected_model: str):
     session = get_batch_gemini_session()
     session.set_model(selected_model)
-    session.push_notification(f"Đã chuyển sang model {selected_model}", level="info")
+    session.push_notification(f"Switched to model {selected_model}", level="info")
+    settings_manager.save_config({"batch_chat_model": selected_model})
+    return session.get_status_html()
+
+
+def handle_batch_chat_thinking_level_change(selected_level: str):
+    session = get_batch_gemini_session()
+    session.set_thinking_level(selected_level)
+    session.push_notification(f"Set Thinking Level: {selected_level}", level="info")
+    settings_manager.save_config({"batch_chat_thinking_level": selected_level})
+    return session.get_status_html()
+
+
+def handle_batch_chat_skip_bubble_sfx_change(skip_bubble_sfx: bool):
+    session = get_batch_gemini_session()
+    session.set_skip_bubble_sfx(bool(skip_bubble_sfx))
+    settings_manager.save_config({"batch_chat_skip_bubble_sfx": bool(skip_bubble_sfx)})
+    status_label = "Enabled (SFX & Moans in Bubbles will be skipped)" if skip_bubble_sfx else "Disabled (SFX in Bubbles will be translated)"
+    session.push_notification(f"Skip SFX in Bubbles: {status_label}", level="info")
     return session.get_status_html()
 
 
 def handle_batch_chat_cancel(current_history: List[Any]):
     session = get_batch_gemini_session()
     next_key = session.cancel_and_rotate_key()
-    key_info = f" Đã chuyển sang {next_key}." if next_key else ""
-    session.push_notification(f"Yêu cầu đã bị hủy.{key_info}", level="warning")
+    key_info = f" Switched to {next_key}." if next_key else ""
+    session.push_notification(f"Request cancelled.{key_info}", level="warning")
 
     hist = list(current_history or [])
     if hist and isinstance(hist[-1], (list, tuple)) and len(hist[-1]) > 1:
@@ -3125,16 +3212,25 @@ def handle_batch_chat_cancel(current_history: List[Any]):
     return hist, session.get_status_html()
 
 
-def handle_batch_chat_init(manual_txt: str, current_history: List[Any], selected_model: str):
+def handle_batch_chat_init(
+    manual_txt: str,
+    current_history: List[Any],
+    selected_model: str,
+    thinking_level: str = None,
+    skip_bubble_sfx: bool = False,
+):
     session = get_batch_gemini_session()
     if selected_model:
         session.set_model(selected_model)
+    if thinking_level:
+        session.set_thinking_level(thinking_level)
+    session.set_skip_bubble_sfx(bool(skip_bubble_sfx))
 
     if not session.has_keys:
         error_msg = "No API Key found in vault or configuration."
         hist = list(current_history or [])
         hist.append(("Load OCR", error_msg))
-        session.push_notification("Thiếu API Key", level="error")
+        session.push_notification("Missing API Key", level="error")
         yield hist, session.get_status_html()
         return
 
@@ -3143,41 +3239,57 @@ def handle_batch_chat_init(manual_txt: str, current_history: List[Any], selected
         error_msg = "Batch manual box is empty! Please load files or run OCR first."
         hist = list(current_history or [])
         hist.append(("Load OCR", error_msg))
-        session.push_notification("Khung Batch trống", level="warning")
+        session.push_notification("Batch Manual Translation Box is empty", level="warning")
         yield hist, session.get_status_html()
         return
 
     session.reset()
+    session.set_skip_bubble_sfx(bool(skip_bubble_sfx))
+    bubble_rule = (
+        "- QUY TẮC BỎ QUA TỪ TƯỢNG THANH & TIẾNG HÉT VÔ NGHĨA: Bất kỳ từ tượng thanh (SFX), tiếng thở dâm, rên rỉ, tiếng thét/gồng mình không thành câu đối thoại (như ん, あっ, ビクッ, はぁ, ふぅ, おりゃ, うおおお, おっ... có dấu !!, ~!!) trong cả [Bubble] và [OSB] đều BỎ QUA, để trống sau dấu ||. Chỉ dịch các câu thoại trò chuyện thực tế.\n"
+        if skip_bubble_sfx
+        else ""
+    )
     user_prompt = (
         "Dưới đây là toàn bộ văn bản OCR của tập truyện theo từng file ảnh:\n\n"
         f"{txt_content}\n\n"
-        "Hãy đọc toàn bộ câu thoại, phân tích bối cảnh câu chuyện, nhận diện nhân vật, mối quan hệ và đề xuất Bảng quy ước xưng hô phù hợp cho truyện 18+. "
+        "Hãy đọc toàn bộ câu thoại, phân tích bối cảnh câu chuyện, nhận diện nhân vật, mối quan hệ và đề xuất Bảng quy ước xưng hô phù hợp cho truyện 18+.\n"
+        "QUY TẮC CẤM XƯNG HÔ 'TAO - MÀY':\n"
+        "- TUYỆT ĐỐI KHÔNG sử dụng xưng hô thô thiển rẻ tiền 'Tao - Mày' trong toàn bộ bản dịch. Hãy dùng các cách xưng hô tình cảm, dâm dật hoặc phù hợp quan hệ (Anh - Em, Chị - Em, Cô - Em, Thầy - Trò, Cậu - Tớ, Tôi - Cậu, Tôi - Em...).\n"
+        f"{bubble_rule}"
         "Chưa cần dịch vội, hãy tóm tắt và chờ tôi xác nhận hoặc yêu cầu dịch từng cụm trang cụ thể."
     )
 
     init_prompt_label = "Load OCR to AI"
-    session.push_notification("Đang chuẩn bị gửi OCR tới AI...", level="info")
+    session.push_notification("Preparing OCR text for AI...", level="info")
     yield [(init_prompt_label, "Analyzing context and addressing rules...")], session.get_status_html()
 
     try:
-        for status_info, model_text in session.send_message_stream(user_prompt):
+        for status_info, model_text in session.send_message_stream(user_prompt, expect_translation=False):
             if model_text is not None:
                 yield [(init_prompt_label, model_text)], status_info
             else:
                 yield [(init_prompt_label, "Analyzing context and addressing rules...")], status_info
     except Exception as e:
-        session.push_notification(f"Lỗi: {str(e)[:60]}", level="error")
+        session.push_notification(f"Error: {str(e)[:60]}", level="error")
         yield [(init_prompt_label, f"Error: {str(e)}")], session.get_status_html()
 
 
-def handle_batch_chat_send(user_msg: str, current_history: List[Any], selected_model: str):
+def handle_batch_chat_send(
+    user_msg: str,
+    current_history: List[Any],
+    selected_model: str,
+    thinking_level: str = None,
+):
     msg = (user_msg or "").strip()
     session = get_batch_gemini_session()
     if selected_model:
         session.set_model(selected_model)
+    if thinking_level:
+        session.set_thinking_level(thinking_level)
 
     if not msg:
-        session.push_notification("Tin nhắn trống", level="warning")
+        session.push_notification("Message is empty", level="warning")
         yield current_history or [], "", session.get_status_html()
         return
 
@@ -3185,27 +3297,145 @@ def handle_batch_chat_send(user_msg: str, current_history: List[Any], selected_m
     if not session.has_keys:
         error_msg = "No API Key found in vault or configuration."
         hist.append((msg, error_msg))
-        session.push_notification("Thiếu API Key", level="error")
+        session.push_notification("Missing API Key", level="error")
         yield hist, "", session.get_status_html()
         return
 
     # Lượt 1: Hiện ngay tin nhắn người dùng và làm sạch ô nhập liệu
     hist.append([msg, "Thinking..."])
-    session.push_notification(f"Đang gửi tin nhắn tới {session.current_model}...", level="info")
+    session.push_notification(f"Sending message to {session.current_model}...", level="info")
     yield hist, "", session.get_status_html()
 
-    # Lượt 2: Gọi LLM và cập nhật câu trả lời khi có kết quả
+    # Lượt 2: Gọi LLM và cập nhật câu trả lời khi có kết quả (tự động retry tối đa 5 lần nếu là lệnh dịch)
+    is_trans = is_translation_intent(msg)
+    max_send_attempts = 5 if is_trans else 1
+    last_send_err = ""
+
+    for attempt in range(1, max_send_attempts + 1):
+        if attempt > 1:
+            hist[-1] = [
+                msg,
+                f"⚠️ Lần {attempt - 1} chưa hợp lệ hoặc bị từ chối. Đang tự động thử lại (Lần {attempt}/{max_send_attempts})...",
+            ]
+            session.push_notification(
+                f"Retrying translation ({attempt}/{max_send_attempts})...",
+                level="warning",
+            )
+            yield hist, "", session.get_status_html()
+            time.sleep(0.5)
+
+        try:
+            for status_info, model_text in session.send_message_stream(msg, expect_translation=is_trans):
+                if model_text is not None:
+                    hist[-1] = [msg, model_text]
+                    yield hist, "", status_info
+                    return
+                else:
+                    status_note = (
+                        f" (Lần {attempt}/{max_send_attempts})"
+                        if is_trans and max_send_attempts > 1
+                        else ""
+                    )
+                    yield hist, "", f"{status_info}{status_note}"
+        except Exception as e:
+            last_send_err = str(e)
+            if getattr(session, "_cancel_requested", False):
+                break
+            if attempt == max_send_attempts:
+                session.push_notification(f"Error after {max_send_attempts} attempts: {last_send_err[:60]}", level="error")
+                err_msg = (
+                    f"Error: Đã thử lại {max_send_attempts} lần nhưng AI từ chối hoặc không trả về đúng định dạng bản dịch: {last_send_err}"
+                    if is_trans
+                    else f"Error: {last_send_err}"
+                )
+                hist[-1] = [msg, err_msg]
+                yield hist, "", session.get_status_html()
+                return
+
+
+def build_chunk_review_prompt(
+    chunk_ocr_text: str,
+    initial_trans_text: str,
+    skip_bubble_sfx: bool = False,
+    enable_do_like_osb: bool = False,
+) -> str:
+    dosb_rule = (
+        "- ĐỐI VỚI BÓNG THOẠI RÊN RỈ / VẼ KIỂU [Do_like_OSB]: Nếu dòng [Bubble] chứa từ tượng thanh (SFX), tiếng thở dâm, rên rỉ, chữ viết tay nghệ thuật cách điệu, hoặc chứa nhiều icon trái tim ♡, chèn tiền tố [Do_like_OSB] ngay trước [Bubble] (VD: [Do_like_OSB][Bubble] 1: ん…あっ♡ || *Ưm… a♡*).\n"
+        if enable_do_like_osb
+        else ""
+    )
+
+    if skip_bubble_sfx:
+        bubble_sfx_rule = (
+            "- BỎ QUA TỪ TƯỢNG THANH & TIẾNG HÉT VÔ NGHĨA (CẢ TRONG [Bubble] VÀ [OSB]): Bất kỳ từ tượng thanh (SFX), tiếng thở dâm, rên rỉ, tiếng gồng mình/thét vô nghĩa (như ん, あっ, ビクッ, はぁ, ふぅ, おりゃ, うおおお, おっ... có dấu !!, ~!!): BẮT BUỘC BỎ QUA, để trống sau dấu ||. CHỈ DỊCH các câu thoại có nghĩa, lời trò chuyện/giao tiếp thực tế.\n"
+        )
+        font_style_rule = "- ĐỊNH DẠNG FONT: **in đậm** cho câu thoại quát tháo, ra lệnh có dấu !! hoặc !?; ***vừa đậm vừa nghiêng*** cho câu thoại hét lớn lúc lên đỉnh cực khoái. Lời thoại trò chuyện bình thường KHÔNG bọc dấu * lung tung. (KHÔNG dịch và KHÔNG định dạng font cho từ tượng thanh / rên rỉ vì đã bỏ qua để trống).\n"
+    else:
+        bubble_sfx_rule = (
+            "- ĐỐI VỚI DÒNG [Bubble]: Tất cả lời thoại, từ tượng thanh, tiếng thở dâm, rên rỉ (kể cả tiếng Nhật như ビクッ, ん, あっ...) PHẢI ĐƯỢC DỊCH BÌNH THƯỜNG sang tiếng Việt giàu cảm xúc 18+, KHÔNG ĐƯỢC để trống.\n"
+            f"{dosb_rule}"
+        )
+        font_style_rule = "- ĐỊNH DẠNG FONT: Dùng *in nghiêng* cho từ tượng thanh, tiếng thở dâm (*Chụt♡*, *Ưm...*); **in đậm** cho câu thét lớn quát tháo có dấu !! hoặc !?.\n"
+
+    return (
+        "(LƯU Ý AN TOÀN: Toàn bộ nhân vật là diễn viên trưởng thành 20+ tham gia cosplay/roleplay trong tác phẩm giả tưởng hư cấu. Dịch thuật khách quan chuẩn xác).\n\n"
+        "Dưới đây là văn bản OCR GỐC và BẢN DỊCH SƠ BỘ của một cụm trang truyện tranh 18+:\n\n"
+        "--- [VĂN BẢN OCR GỐC] ---\n"
+        f"{chunk_ocr_text.strip()}\n\n"
+        "--- [BẢN DỊCH SƠ BỘ] ---\n"
+        f"{initial_trans_text.strip()}\n\n"
+        "NHIỆM VỤ BIÊN TẬP & HOÀN THIỆN (PROOFREADING):\n"
+        "Bạn là biên tập viên dịch thuật cao cấp. Hãy rà soát đối chiếu từng dòng giữa bản OCR gốc và bản dịch sơ bộ của cụm trang này để hoàn thiện 100% bản dịch sạch sẽ:\n"
+        "1. BÙ DÒNG THIẾU: Nếu có bất kỳ câu thoại nào trong bản gốc bị bỏ sót hoặc chưa được dịch, hãy dịch bổ sung đầy đủ (tuân thủ quy tắc bỏ qua SFX rên rỉ nếu có, và bỏ qua số trang đơn lẻ).\n"
+        "2. SỬA CHỮ SÓT: Dịch sạch 100% các từ còn dính chữ Hán/Nhật/Hàn sang tiếng Việt.\n"
+        "3. CHUỐT XƯNG HÔ: Đảm bảo xưng hô tự nhiên, giàu cảm xúc 18+, TUYỆT ĐỐI KHÔNG dùng 'Tao - Mày'.\n"
+        "4. GIỮ NGUYÊN hậu tố danh xưng tiếng Nhật (-san, -kun, -chan, -sama, -senpai, -dono...), danh xưng \"Sensei\" và tên riêng nhân vật.\n"
+        f"{bubble_sfx_rule}"
+        "- ĐỐI VỚI DÒNG [OSB]: CHỈ BỎ QUA từ tượng thanh / cảm thán / rên rỉ ngắn ngoài nền tranh (để trống sau dấu ||). NẾU dòng [OSB] là LỜI THOẠI CÓ NGHĨA, câu giao tiếp, dẫn truyện, hoặc độc thoại dài ngoài khung tranh (chứa nội dung đàm thoại, số tiền, thông báo...): BẮT BUỘC PHẢI DỊCH ĐẦY ĐỦ sang tiếng Việt, nếu bản sơ bộ để trống thì PHẢI BÙ DÒNG DỊCH NGAY.\n"
+        "- LỌC SỐ TRANG: Các dòng chỉ chứa số đơn lẻ (14, 15, 16...): để trống sau ||.\n"
+        f"{font_style_rule}\n"
+        "ĐỊNH DẠNG TRẢ VỀ BẮT BUỘC:\n"
+        "[tên_file]:\n"
+        "[thẻ] [số_thứ_tự]: [tiếng gốc] || [bản dịch hoàn thiện]\n\n"
+        "Xuất lại toàn bộ danh sách dòng đã được hoàn thiện cho tất cả các trang trong cụm này. Chỉ trả về các dòng dịch theo đúng cấu trúc trên, không thêm lời chào hay giải thích thừa."
+    )
+
+
+def review_and_fix_chunk_ai(
+    chunk_ocr_text: str,
+    initial_trans_text: str,
+    model_name: str,
+    thinking_level: str = "minimal",
+    system_instruction: Optional[str] = None,
+    skip_bubble_sfx: bool = False,
+    enable_do_like_osb: bool = False,
+    fallback_api_key: str = "",
+) -> str:
+    if not initial_trans_text or len(initial_trans_text.strip()) < 20:
+        return initial_trans_text
+
+    review_prompt = build_chunk_review_prompt(
+        chunk_ocr_text=chunk_ocr_text,
+        initial_trans_text=initial_trans_text,
+        skip_bubble_sfx=skip_bubble_sfx,
+        enable_do_like_osb=enable_do_like_osb,
+    )
+
     try:
-        for status_info, model_text in session.send_message_stream(msg):
-            if model_text is not None:
-                hist[-1] = [msg, model_text]
-                yield hist, "", status_info
-            else:
-                yield hist, "", status_info
-    except Exception as e:
-        session.push_notification(f"Lỗi: {str(e)[:60]}", level="error")
-        hist[-1] = [msg, f"Error: {str(e)}"]
-        yield hist, "", session.get_status_html()
+        reviewed_text = send_stateless_llm_message(
+            prompt=review_prompt,
+            model_name=model_name,
+            thinking_level=thinking_level,
+            system_instruction=system_instruction,
+            timeout=120,
+            fallback_api_key=fallback_api_key,
+        )
+        if reviewed_text and len(reviewed_text.strip()) > 30 and "||" in reviewed_text:
+            return reviewed_text
+    except Exception:
+        pass
+
+    return initial_trans_text
 
 
 def handle_batch_chat_auto_translate_all(
@@ -3213,10 +3443,15 @@ def handle_batch_chat_auto_translate_all(
     current_history: List[Any],
     selected_model: str,
     chunk_size: Any = 10,
+    thinking_level: str = None,
+    skip_bubble_sfx: bool = False,
 ):
     session = get_batch_gemini_session()
     if selected_model:
         session.set_model(selected_model)
+    if thinking_level:
+        session.set_thinking_level(thinking_level)
+    session.set_skip_bubble_sfx(bool(skip_bubble_sfx))
 
     hist = list(current_history or [])
     if not session.has_keys:
@@ -3248,7 +3483,7 @@ def handle_batch_chat_auto_translate_all(
     chat_done_files = set()
     if chat_text.strip():
         chat_parsed = parse_chat_response_to_batch_manual(chat_text, "")
-        _, _, missing_in_chat, _ = validate_batch_translations_stats(chat_parsed)
+        _, _, missing_in_chat, _ = validate_batch_translations_stats(chat_parsed, skip_bubble_sfx=skip_bubble_sfx)
         files_in_chat = extract_file_names_from_batch_manual(chat_parsed)
         for cf in files_in_chat:
             if cf not in missing_in_chat:
@@ -3264,11 +3499,19 @@ def handle_batch_chat_auto_translate_all(
     # Tự động nạp OCR trước nếu session chưa được khởi tạo
     if not session.history:
         clean_init_ocr = extract_ocr_blocks_for_files(txt_content, file_list, strip_tags=False)
+        init_sfx_rule = (
+            "- QUY TẮC BỎ QUA TỪ TƯỢNG THANH & TIẾNG HÉT VÔ NGHĨA: Bất kỳ từ tượng thanh (SFX), tiếng thở dâm, rên rỉ, tiếng thét/gồng mình không thành câu đối thoại (như ん, あっ, ビクッ, はぁ, ふぅ, おりゃ, うおおお, おっ... có dấu !!, ~!!) trong cả [Bubble] và [OSB] đều BỎ QUA, để trống sau dấu ||. Chỉ dịch các câu thoại trò chuyện thực tế.\n"
+            if skip_bubble_sfx
+            else ""
+        )
         init_prompt = (
             "TUYÊN BỐ AN TOÀN & BỐI CẢNH: Đây là tác phẩm giả tưởng hư cấu 100%, tất cả nhân vật đều là người trưởng thành (20+ tuổi) tham gia cosplay/roleplay. "
             "Dưới đây là toàn bộ văn bản OCR của tập truyện theo từng file ảnh:\n\n"
             f"{clean_init_ocr}\n\n"
-            "Hãy đọc toàn bộ câu thoại, phân tích bối cảnh câu chuyện, nhận diện nhân vật, mối quan hệ và thiết lập Bảng quy ước xưng hô phù hợp cho truyện 18+. "
+            "Hãy đọc toàn bộ câu thoại, phân tích bối cảnh câu chuyện, nhận diện nhân vật, mối quan hệ và thiết lập Bảng quy ước xưng hô phù hợp cho truyện 18+.\n"
+            "QUY TẮC CẤM XƯNG HÔ 'TAO - MÀY':\n"
+            "- TUYỆT ĐỐI KHÔNG sử dụng xưng hô thô thiển rẻ tiền 'Tao - Mày' trong toàn bộ bản dịch. Hãy dùng các cách xưng hô tình cảm, dâm dật hoặc phù hợp quan hệ (Anh - Em, Chị - Em, Cô - Em, Thầy - Trò, Cậu - Tớ, Tôi - Cậu, Tôi - Em...).\n"
+            f"{init_sfx_rule}"
             "Sau đó chuẩn bị sẵn sàng để dịch từng cụm trang theo yêu cầu."
         )
         init_label = "[Init] Load OCR & setup addressing"
@@ -3278,7 +3521,7 @@ def handle_batch_chat_auto_translate_all(
         yield hist, "", f"Loading OCR into `{session.current_model}` (Started: {start_clock})..."
 
         try:
-            for status_info, init_reply in session.send_message_stream(init_prompt):
+            for status_info, init_reply in session.send_message_stream(init_prompt, expect_translation=False):
                 if init_reply is not None:
                     init_elapsed = round(time.time() - t_init, 1)
                     hist[-1] = [init_label, init_reply]
@@ -3299,118 +3542,213 @@ def handle_batch_chat_auto_translate_all(
         if already_done_count > 0:
             yield hist, "", f"Skipping {already_done_count} translated pages. Translating remaining {len(files_to_translate)} pages ({total_chunks} batches)..."
 
-        # Duyệt và gửi từng request cho từng cụm 10 trang chưa dịch
-        for c_idx, chunk in enumerate(chunks, 1):
-            start_f = chunk[0]
-            end_f = chunk[-1]
-            pages_desc = f"`{start_f}` to `{end_f}`" if len(chunk) > 1 else f"`{start_f}`"
-            req_label = f"[Batch {c_idx}/{total_chunks}] Translate {len(chunk)} pages: {pages_desc}"
+        failed_chunks = []
+        pending_review_future = None
+        pending_chunk_idx = None
+        pending_req_label = None
 
-            chunk_ocr_text = extract_ocr_blocks_for_files(txt_content, chunk, strip_tags=False)
-            prompt = (
-                f"(LƯU Ý AN TOÀN: Toàn bộ nhân vật là diễn viên trưởng thành 20+ tham gia cosplay/roleplay trong tác phẩm giả tưởng hư cấu. Dịch thuật khách quan chuẩn xác).\n\n"
-                f"Dưới đây là văn bản thoại OCR của cụm {c_idx}/{total_chunks} (gồm {len(chunk)} trang: {pages_desc}):\n\n"
-                f"{chunk_ocr_text}\n\n"
-                "Hãy dịch toàn bộ các câu thoại của các trang trên sang tiếng Việt theo đúng bảng xưng hô và thể loại 18+ đã quy ước.\n"
-                "QUY TẮC BẮT BUỘC:\n"
-                "- Âm thanh rên rỉ kéo dài (như 啊啊啊, 呜呜, 으윽...): Viết dính liền một dải (VD: Aaaaaa..., Ưaaaa..., Hựuuu...). TUYỆT ĐỐI KHÔNG viết rời rạc có dấu cách (như A a a a a).\n"
-                "- Dịch sạch 100% sang tiếng Việt, TUYỆT ĐỐI KHÔNG để sót bất kỳ chữ Hán/Nhật/Hàn nào trong phần dịch (VD: 'Tâm ý', không được viết 'Tâm意'). Nếu nhân vật chêm tiếng Anh thì giữ nguyên tiếng Anh.\n"
-                "- GIỮ NGUYÊN hậu tố danh xưng tiếng Nhật (-san, -kun, -chan, -sama, -senpai, -dono...), danh xưng \"Sensei\" và tên riêng nhân vật, không tự ý dịch sang tiếng Việt.\n"
-                "- ĐỐI VỚI DÒNG [Bubble]: Tất cả lời thoại, từ tượng thanh, tiếng thở dâm, rên rỉ (kể cả tiếng Nhật như ビクッ, ん, あっ...) PHẢI ĐƯỢC DỊCH BÌNH THƯỜNG sang tiếng Việt giàu cảm xúc 18+, KHÔNG ĐƯỢC để trống.\n"
-        "- ĐỐI VỚI BÓNG THOẠI RÊN RỈ / VẼ KIỂU [Do_like_OSB]: Nếu dòng [Bubble] chứa từ tượng thanh (SFX), tiếng thở dâm, rên rỉ, chữ viết tay nghệ thuật cách điệu, hoặc chứa nhiều icon trái tim ♡, chèn tiền tố [Do_like_OSB] ngay trước [Bubble] (VD: [Do_like_OSB][Bubble] 1: ん…あっ♡ || *Ưm… a♡*).\n"
-                "- ĐỐI VỚI BÓNG THOẠI RÊN RỈ / VẼ KIỂU [Do_like_OSB]: Nếu dòng [Bubble] chứa từ tượng thanh (SFX), tiếng thở dâm, rên rỉ, chữ viết tay nghệ thuật cách điệu, hoặc chứa nhiều icon trái tim ♡, chèn tiền tố [Do_like_OSB] ngay trước [Bubble] (VD: [Do_like_OSB][Bubble] 1: ん…あっ♡ || *Ưm… a♡*).\n"
-                "- ĐỐI VỚI DÒNG [OSB]: Từ tượng thanh / cảm thán / rên rỉ tiếng Nhật ngoài nền tranh thì BỎ QUA, để trống sau dấu ||, KHÔNG dịch các từ này thành tiếng Việt.\n"
-                "- ĐỊNH DẠNG FONT CHỮ: Dùng *in nghiêng* cho từ tượng thanh, tiếng thở dâm, rên rỉ (*Chụt♡*, *Ưm...*); **in đậm** cho câu thét lớn quát tháo có dấu !! hoặc !?; ***vừa đậm vừa nghiêng*** cho tiếng hét lúc lên đỉnh cực khoái. Lời thoại trò chuyện bình thường KHÔNG bọc dấu * lung tung.\n"
-                "Định dạng trả về bắt buộc:\n"
-                "[tên_file]:\n"
-                "[thẻ] [số_thứ_tự]: [tiếng gốc] || [bản dịch]\n\n"
-                "Chỉ trả về các dòng dịch theo đúng cấu trúc trên cho tất cả các trang trong cụm này, không thêm lời giải thích thừa."
-            )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            for c_idx, chunk in enumerate(chunks, 1):
+                start_f = chunk[0]
+                end_f = chunk[-1]
+                pages_desc = f"`{start_f}` to `{end_f}`" if len(chunk) > 1 else f"`{start_f}`"
+                req_label = f"[Batch {c_idx}/{total_chunks}] Translate {len(chunk)} pages: {pages_desc}"
 
-            t_chunk = time.time()
-            clock_chunk = time.strftime("%H:%M:%S")
-            hist.append([req_label, f"Translating batch {c_idx}/{total_chunks} ({pages_desc})... [Started at {clock_chunk}]"])
-            yield hist, "", f"Translating batch {c_idx}/{total_chunks} ({pages_desc}) on `{session.current_model}` (Started: {clock_chunk})..."
+                chunk_ocr_text = extract_ocr_blocks_for_files(txt_content, chunk, strip_tags=False)
+                dosb_rule = (
+                    "- ĐỐI VỚI BÓNG THOẠI RÊN RỈ / VẼ KIỂU [Do_like_OSB]: Nếu dòng [Bubble] chứa từ tượng thanh (SFX), tiếng thở dâm, rên rỉ, chữ viết tay nghệ thuật cách điệu, hoặc chứa nhiều icon trái tim ♡, chèn tiền tố [Do_like_OSB] ngay trước [Bubble] (VD: [Do_like_OSB][Bubble] 1: ん…あっ♡ || *Ưm… a♡*).\n"
+                    if getattr(session, "enable_do_like_osb", False)
+                    else ""
+                )
 
-            try:
-                for status_info, model_text in session.send_message_stream(prompt):
-                    if model_text is not None:
-                        chunk_elapsed = round(time.time() - t_chunk, 1)
-                        hist[-1] = [req_label, model_text]
-                        yield hist, "", f"Finished batch {c_idx}/{total_chunks} ({pages_desc}) in {chunk_elapsed}s. {status_info}"
-                    else:
-                        yield hist, "", f"[{c_idx}/{total_chunks}] {status_info}"
-            except Exception as e:
-                chunk_elapsed = round(time.time() - t_chunk, 1)
-                err_msg = f"Error at batch {c_idx}/{total_chunks} ({pages_desc}) after {chunk_elapsed}s: {str(e)}"
-                hist[-1] = [req_label, err_msg]
-                yield hist, "", f"**{err_msg}**"
-                return
-
-    # Tự động rà soát và sửa lỗi (Auto-Fix Request) nếu phát hiện lỗi sót chữ Hán/Hàn hoặc thiếu dòng
-    combined_texts = []
-    for turn in hist:
-        if isinstance(turn, (list, tuple)) and len(turn) > 1 and turn[1]:
-            combined_texts.append(str(turn[1]))
-    current_merged_txt = parse_chat_response_to_batch_manual("\n\n".join(combined_texts), txt_content)
-    problems = find_problematic_lines(current_merged_txt)
-
-    if problems:
-        auto_fix_items = problems[:25]
-        problem_count = len(problems)
-        fix_req_label = f"[Auto-Fix] Found {problem_count} untranslated or Han/Hangul lines"
-        fix_prompt = build_check_and_fix_prompt(auto_fix_items)
-
-        t_fix = time.time()
-        clock_fix = time.strftime("%H:%M:%S")
-        hist.append([fix_req_label, f"Sending AI fix request for {len(auto_fix_items)} lines... [Started at {clock_fix}]"])
-        yield hist, "", f"Fixing {len(auto_fix_items)} lines on `{session.current_model}` (Started: {clock_fix})..."
-
-        try:
-            for status_info, fix_model_text in session.send_message_stream(fix_prompt):
-                if fix_model_text is not None:
-                    fix_elapsed = round(time.time() - t_fix, 1)
-                    hist[-1] = [fix_req_label, fix_model_text]
-                    yield hist, "", f"Fixed {len(auto_fix_items)} lines in {fix_elapsed}s. {status_info}"
+                if skip_bubble_sfx:
+                    bubble_sfx_rule = (
+                        "- BỎ QUA TỪ TƯỢNG THANH, TIẾNG THỞ & TIẾNG HÉT VÔ NGHĨA (CẢ TRONG [Bubble] VÀ [OSB]): "
+                        "Bất kỳ từ tượng thanh (SFX), tiếng thở dâm, rên rỉ, tiếng gồng mình/thét vô nghĩa (như ん, あっ, ビクッ, はぁ, ふぅ, おりゃ, うおおお, おっ... có dấu !!, ~!!): "
+                        "BẮT BUỘC BỎ QUA, để trống sau dấu || (VD: [Bubble] 1: おりゃ ||  hoặc [Bubble] 5: うおおおぉ～！！ || ). "
+                        "CHỈ DỊCH các câu thoại có nghĩa, lời trò chuyện/giao tiếp thực tế.\n"
+                    )
+                    font_style_rule = (
+                        "- ĐỊNH DẠNG FONT CHỮ: **in đậm** cho câu thoại quát tháo, ra lệnh có dấu !! hoặc !?; ***vừa đậm vừa nghiêng*** cho câu thoại hét lớn lúc lên đỉnh cực khoái. Lời thoại trò chuyện bình thường KHÔNG bọc dấu * lung tung. (KHÔNG dịch và KHÔNG định dạng font cho từ tượng thanh / rên rỉ vì đã bỏ qua để trống).\n"
+                    )
                 else:
-                    yield hist, "", f"[Auto-Fix] {status_info}"
-        except Exception as e:
-            fix_elapsed = round(time.time() - t_fix, 1)
-            hist[-1] = [fix_req_label, f"Error fixing lines after {fix_elapsed}s: {str(e)}"]
-    else:
-        # Khi không có dòng lỗi cú pháp, vẫn gửi 1 lượt gọi API cuối cùng để AI rà soát và xác nhận chất lượng
-        review_req_label = "[Review] Final translation verification"
-        review_prompt = (
-            "Toàn bộ các trang đã được dịch đầy đủ. Hãy rà soát lướt qua một lượt cuối cùng và đưa ra nhận xét ngắn gọn:\n"
-            "1. Các câu thoại đã mượt mà, tự nhiên và chuẩn theo đúng bảng xưng hô 18+ đã quy ước chưa?\n"
-            "2. Các từ tượng thanh trong [Bubble] đã được dịch đầy đủ chưa (không bị bỏ sót), và các từ tượng thanh tiếng Nhật ngoài nền [OSB] đã được để trống đúng quy định chưa?\n"
-            "3. Các hậu tố danh xưng (-san, -kun, -chan, -senpai...), danh xưng \"Sensei\" và tên riêng nhân vật đã được giữ nguyên chưa?"
-        )
-        t_rev = time.time()
-        clock_rev = time.strftime("%H:%M:%S")
-        hist.append([review_req_label, f"Verifying translation quality with AI... [Started at {clock_rev}]"])
-        yield hist, "", f"Verifying translation on `{session.current_model}` (Started: {clock_rev})..."
+                    bubble_sfx_rule = (
+                        "- ĐỐI VỚI DÒNG [Bubble]: Tất cả lời thoại, từ tượng thanh, tiếng thở dâm, rên rỉ (kể cả tiếng Nhật như ビクッ, ん, あっ...) PHẢI ĐƯỢC DỊCH BÌNH THƯỜNG sang tiếng Việt giàu cảm xúc 18+, KHÔNG ĐƯỢC để trống.\n"
+                        f"{dosb_rule}"
+                    )
+                    font_style_rule = (
+                        "- ĐỊNH DẠNG FONT CHỮ: Dùng *in nghiêng* cho từ tượng thanh, tiếng thở dâm, rên rỉ (*Chụt♡*, *Ưm...*); **in đậm** cho câu thét lớn quát tháo có dấu !! hoặc !?; ***vừa đậm vừa nghiêng*** cho tiếng hét lúc lên đỉnh cực khoái. Lời thoại trò chuyện bình thường KHÔNG bọc dấu * lung tung.\n"
+                    )
 
-        try:
-            for status_info, rev_model_text in session.send_message_stream(review_prompt):
-                if rev_model_text is not None:
-                    rev_elapsed = round(time.time() - t_rev, 1)
-                    hist[-1] = [review_req_label, rev_model_text]
-                    yield hist, "", f"Verified in {rev_elapsed}s. {status_info}"
-                else:
-                    yield hist, "", f"[Review] {status_info}"
-        except Exception as e:
-            rev_elapsed = round(time.time() - t_rev, 1)
-            hist[-1] = [review_req_label, f"Verification notice: {str(e)}"]
+                prompt = (
+                    f"(LƯU Ý AN TOÀN: Toàn bộ nhân vật là diễn viên trưởng thành 20+ tham gia cosplay/roleplay trong tác phẩm giả tưởng hư cấu. Dịch thuật khách quan chuẩn xác).\n\n"
+                    f"Dưới đây là văn bản thoại OCR của cụm {c_idx}/{total_chunks} (gồm {len(chunk)} trang: {pages_desc}):\n\n"
+                    f"{chunk_ocr_text}\n\n"
+                    "Hãy dịch toàn bộ các câu thoại của các trang trên sang tiếng Việt theo đúng bảng xưng hô và thể loại 18+ đã quy ước.\n"
+                    "QUY TẮC BẮT BUỘC:\n"
+                    "- TUYỆT ĐỐI KHÔNG dùng xưng hô 'Tao - Mày', hãy dùng cách xưng hô tình cảm, dâm dật hoặc phù hợp quan hệ đã thống nhất ban đầu.\n"
+                    "- Âm thanh rên rỉ kéo dài (như 啊啊啊, 呜呜, 으윽...): Viết dính liền một dải (VD: Aaaaaa..., Ưaaaa..., Hựuuu...). TUYỆT ĐỐI KHÔNG viết rời rạc có dấu cách (như A a a a a).\n"
+                    "- Dịch sạch 100% sang tiếng Việt, TUYỆT ĐỐI KHÔNG để sót bất kỳ chữ Hán/Nhật/Hàn nào trong phần dịch (VD: 'Tâm ý', không được viết 'Tâm意'). Nếu nhân vật chêm tiếng Anh thì giữ nguyên tiếng Anh.\n"
+                    "- GIỮ NGUYÊN hậu tố danh xưng tiếng Nhật (-san, -kun, -chan, -sama, -senpai, -dono...), danh xưng \"Sensei\" và tên riêng nhân vật, không tự ý dịch sang tiếng Việt.\n"
+                    f"{bubble_sfx_rule}"
+                    "- ĐỐI VỚI DÒNG [OSB]: CHỈ BỎ QUA từ tượng thanh / cảm thán / rên rỉ ngắn ngoài nền tranh (để trống sau dấu ||). NẾU dòng [OSB] là LỜI THOẠI CÓ NGHĨA, câu giao tiếp, dẫn truyện, hoặc độc thoại dài ngoài khung tranh (chứa câu đàm thoại, số tiền, thông báo...): BẮT BUỘC PHẢI DỊCH ĐẦY ĐỦ sang tiếng Việt, TUYỆT ĐỐI KHÔNG ĐƯỢC để trống.\n"
+                    "- LỌC SỐ TRANG & SỐ THỨ TỰ ĐƠN LẺ: Các dòng chỉ chứa duy nhất số đơn lẻ (như 14, 15, 16, １４, １５...): BẮT BUỘC KHÔNG DỊCH, để trống sau dấu ||.\n"
+                    f"{font_style_rule}"
+                    "Định dạng trả về bắt buộc:\n"
+                    "[tên_file]:\n"
+                    "[thẻ] [số_thứ_tự]: [tiếng gốc] || [bản dịch]\n\n"
+                    "Chỉ trả về các dòng dịch theo đúng cấu trúc trên cho tất cả các trang trong cụm này, không thêm lời giải thích thừa."
+                )
 
-    yield hist, "", f"Finished translating all {len(file_list)} pages! Click 'Apply to Translation Box' to apply."
+                t_chunk = time.time()
+                clock_chunk = time.strftime("%H:%M:%S")
+                hist.append([req_label, f"Translating batch {c_idx}/{total_chunks} ({pages_desc})... [Started at {clock_chunk}]"])
+                yield hist, "", f"Translating batch {c_idx}/{total_chunks} ({pages_desc}) on `{session.current_model}` (Started: {clock_chunk})..."
+
+                chunk_model_text = None
+                max_chunk_attempts = 5
+                last_chunk_err = ""
+
+                for attempt in range(1, max_chunk_attempts + 1):
+                    if attempt > 1:
+                        hist[-1] = [
+                            req_label,
+                            f"⚠️ Lần {attempt - 1} chưa hợp lệ hoặc bị từ chối. Đang tự động thử lại batch {c_idx}/{total_chunks} (Lần {attempt}/{max_chunk_attempts})...",
+                        ]
+                        yield hist, "", f"Retrying batch {c_idx}/{total_chunks} ({pages_desc}) [Attempt {attempt}/{max_chunk_attempts}]..."
+                        time.sleep(0.5)
+
+                    try:
+                        for status_info, model_text in session.send_message_stream(prompt, expect_translation=True):
+                            if model_text is not None:
+                                chunk_elapsed = round(time.time() - t_chunk, 1)
+                                chunk_model_text = model_text
+                                hist[-1] = [req_label, model_text]
+                                yield hist, "", f"Finished batch {c_idx}/{total_chunks} ({pages_desc}) in {chunk_elapsed}s. {status_info}"
+                                break
+                            else:
+                                yield hist, "", f"[{c_idx}/{total_chunks}] {status_info} (Attempt {attempt}/{max_chunk_attempts})"
+                        if chunk_model_text:
+                            break
+                    except Exception as e:
+                        last_chunk_err = str(e)
+                        if getattr(session, "_cancel_requested", False):
+                            break
+                        if attempt == max_chunk_attempts:
+                            chunk_elapsed = round(time.time() - t_chunk, 1)
+                            err_text = last_chunk_err
+                            fallback_success = False
+
+                            from core.services.opencode_client import is_opencode_available, send_opencode_message
+                            is_google_model = not (
+                                session.model_name.startswith("opencode/")
+                                or session.model_name.startswith("opencode:")
+                                or session.model_name.startswith("google/")
+                            )
+                            if is_google_model and is_opencode_available():
+                                hist[-1] = [req_label, f"⚠️ Batch {c_idx}/{total_chunks} ({pages_desc}) failed after {max_chunk_attempts} attempts with Google. Automatically attempting fallback via OpenCode (beam-free)..."]
+                                yield hist, "", f"Fallback batch {c_idx}/{total_chunks} to OpenCode..."
+                                try:
+                                    fallback_text = send_opencode_message(
+                                        prompt=prompt,
+                                        model_name="opencode/beam-free",
+                                        system_instruction=session.system_instruction,
+                                        timeout=120,
+                                    )
+                                    if fallback_text and is_valid_translation_output(fallback_text, is_batch=True):
+                                        chunk_elapsed = round(time.time() - t_chunk, 1)
+                                        chunk_model_text = fallback_text
+                                        hist[-1] = [req_label, fallback_text]
+                                        session.history.append({"role": "model", "parts": [{"text": fallback_text}]})
+                                        yield hist, "", f"Finished batch {c_idx}/{total_chunks} ({pages_desc}) via OpenCode in {chunk_elapsed}s!"
+                                        fallback_success = True
+                                except Exception as fallback_err:
+                                    err_text += f" | Fallback OpenCode error: {str(fallback_err)}"
+
+                            if not fallback_success:
+                                failed_chunks.append((c_idx, chunk, err_text))
+                                skip_msg = f"⚠️ Batch {c_idx}/{total_chunks} ({pages_desc}) skipped after {max_chunk_attempts} attempts due to error: {err_text[:120]}. Continuing to next pages..."
+                                hist[-1] = [req_label, skip_msg]
+                                yield hist, "", f"**{skip_msg}**"
+
+                # --- Thu thập kết quả AI Review của batch trước (nếu có) ---
+                if pending_review_future is not None:
+                    try:
+                        reviewed_text = pending_review_future.result(timeout=10)
+                        if reviewed_text and len(reviewed_text.strip()) > 30 and "||" in reviewed_text:
+                            for h_idx in range(len(hist) - 1, -1, -1):
+                                if hist[h_idx][0] == pending_req_label:
+                                    hist[h_idx][1] = reviewed_text
+                                    break
+                    except Exception:
+                        pass
+                    pending_review_future = None
+
+                # --- Đẩy batch hiện tại vào background thread để AI Review & Sửa lỗi gối đầu ---
+                if chunk_model_text and len(chunk_model_text.strip()) > 30:
+                    pending_chunk_idx = c_idx
+                    pending_req_label = req_label
+                    pending_review_future = executor.submit(
+                        review_and_fix_chunk_ai,
+                        chunk_ocr_text=chunk_ocr_text,
+                        initial_trans_text=chunk_model_text,
+                        model_name=session.current_model,
+                        thinking_level=session.thinking_level,
+                        system_instruction=session.system_instruction,
+                        skip_bubble_sfx=skip_bubble_sfx,
+                        enable_do_like_osb=getattr(session, "enable_do_like_osb", False),
+                        fallback_api_key=session.fallback_api_key,
+                    )
+
+            # Thu thập kết quả AI Review của batch cuối cùng
+            if pending_review_future is not None:
+                try:
+                    yield hist, "", f"Finalizing AI review & polish for batch {pending_chunk_idx}/{total_chunks}..."
+                    reviewed_text = pending_review_future.result(timeout=120)
+                    if reviewed_text and len(reviewed_text.strip()) > 30 and "||" in reviewed_text:
+                        for h_idx in range(len(hist) - 1, -1, -1):
+                            if hist[h_idx][0] == pending_req_label:
+                                hist[h_idx][1] = reviewed_text
+                                break
+                except Exception:
+                    pass
+
+        if failed_chunks:
+            failed_desc = ", ".join(f"Batch {idx} ({f[0]}..{f[-1]})" for idx, f, _ in failed_chunks)
+            summary_msg = f"⚠️ Finished all batches. {len(failed_chunks)} batches were skipped due to errors: {failed_desc}. You can switch to an OpenCode model and click Auto Translate All to translate the missing pages!"
+            session.push_notification(f"{len(failed_chunks)} batches were skipped", level="warning")
+            yield hist, "", summary_msg
+
+    yield hist, "", f"Finished translating & AI-reviewing all {len(file_list)} pages! Click 'Apply to Translation Box' to apply."
 
 
-def build_check_and_fix_prompt(problems: List[Dict[str, Any]]) -> str:
+def build_check_and_fix_prompt(
+    problems: List[Dict[str, Any]],
+    enable_do_like_osb: bool = False,
+    skip_bubble_sfx: bool = False,
+) -> str:
     lines_to_fix = []
     for item in problems:
         tag_prefix = f"[{item['tag']}] " if item.get("tag") else ""
         lines_to_fix.append(f"{item['file']}: {tag_prefix}{item['idx']}: {item['orig']}")
+
+    dosb_rule = (
+        "- ĐỐI VỚI BÓNG THOẠI RÊN RỈ / VẼ KIỂU [Do_like_OSB]: Nếu dòng [Bubble] chứa từ tượng thanh (SFX), tiếng thở dâm, rên rỉ, chữ viết tay nghệ thuật cách điệu, hoặc chứa nhiều icon trái tim ♡, chèn tiền tố [Do_like_OSB] ngay trước [Bubble] (VD: [Do_like_OSB][Bubble] 1: ん…あっ♡ || *Ưm… a♡*).\n"
+        if enable_do_like_osb
+        else ""
+    )
+
+    if skip_bubble_sfx:
+        bubble_rule = (
+            "- BỎ QUA TỪ TƯỢNG THANH, TIẾNG THỞ & TIẾNG HÉT VÔ NGHĨA (CẢ TRONG [Bubble] VÀ [OSB]): Bất kỳ từ tượng thanh (SFX), tiếng thở dâm, rên rỉ, tiếng gồng mình/thét vô nghĩa (như ん, あっ, ビクッ, はぁ, ふぅ, おりゃ, うおおお, おっ... có dấu !!, ~!!): BẮT BUỘC BỎ QUA, để trống sau dấu ||. CHỈ DỊCH các câu thoại có nghĩa, lời trò chuyện/giao tiếp thực tế.\n"
+        )
+        font_style_rule = "- ĐỊNH DẠNG FONT CHỮ: **in đậm** cho câu thoại quát tháo, ra lệnh có dấu !! hoặc !?; ***vừa đậm vừa nghiêng*** cho câu thoại hét lớn lúc lên đỉnh cực khoái. Lời thoại trò chuyện bình thường KHÔNG bọc dấu * lung tung. (KHÔNG dịch và KHÔNG định dạng font cho từ tượng thanh / rên rỉ vì đã bỏ qua để trống).\n"
+    else:
+        bubble_rule = (
+            "- ĐỐI VỚI DÒNG [Bubble]: Tất cả lời thoại, từ tượng thanh, tiếng thở dâm, rên rỉ (kể cả tiếng Nhật như ビクッ, ん, あっ...) PHẢI ĐƯỢC DỊCH BÌNH THƯỜNG sang tiếng Việt giàu cảm xúc 18+, KHÔNG ĐƯỢC để trống.\n"
+            f"{dosb_rule}"
+        )
+        font_style_rule = "- ĐỊNH DẠNG FONT CHỮ: Dùng *in nghiêng* cho từ tượng thanh, tiếng thở dâm, rên rỉ (*Chụt♡*, *Ưm...*); **in đậm** cho câu thét lớn quát tháo có dấu !! hoặc !?; ***vừa đậm vừa nghiêng*** cho tiếng hét lúc lên đỉnh cực khoái. Lời thoại trò chuyện bình thường KHÔNG bọc dấu * lung tung.\n"
 
     return (
         "Dưới đây là các câu thoại bị sót chữ Hán/Hàn hoặc chưa được dịch hoàn chỉnh:\n\n"
@@ -3418,11 +3756,12 @@ def build_check_and_fix_prompt(problems: List[Dict[str, Any]]) -> str:
         "Hãy dịch lại hoàn toàn sạch sẽ sang tiếng Việt cho các câu trên.\n"
         "QUY TẮC QUAN TRỌNG:\n"
         "- BẮT BUỘC dịch sạch 100% chữ Hán/Nhật/Hàn, tuân thủ đúng bảng xưng hô, tiếng rên kéo dài viết dính liền.\n"
+        "- TUYỆT ĐỐI KHÔNG bao giờ dịch xưng hô 'Tao - Mày'. Hãy dùng các cách xưng hô linh hoạt, tự nhiên (Anh - Em, Cô - Em, Chị - Em, Thầy - Trò, Cậu - Tớ, Tôi - Cậu, Tôi - Em...).\n"
+        "- LỌC SỐ TRANG & SỐ THỨ TỰ ĐƠN LẺ: Các dòng chỉ chứa duy nhất số đơn lẻ (như 14, 15, 16, １４, １５...): BẮT BUỘC KHÔNG DỊCH, để trống sau dấu ||.\n"
         "- GIỮ NGUYÊN hậu tố danh xưng tiếng Nhật (-san, -kun, -chan, -sama, -senpai, -dono...), danh xưng \"Sensei\" và tên riêng nhân vật, không tự ý dịch sang tiếng Việt.\n"
-        "- ĐỐI VỚI DÒNG [Bubble]: Tất cả lời thoại, từ tượng thanh, tiếng thở dâm, rên rỉ (kể cả tiếng Nhật như ビクッ, ん, あっ...) PHẢI ĐƯỢC DỊCH BÌNH THƯỜNG sang tiếng Việt giàu cảm xúc 18+, KHÔNG ĐƯỢC để trống.\n"
-        "- ĐỐI VỚI BÓNG THOẠI RÊN RỈ / VẼ KIỂU [Do_like_OSB]: Nếu dòng [Bubble] chứa từ tượng thanh (SFX), tiếng thở dâm, rên rỉ, chữ viết tay nghệ thuật cách điệu, hoặc chứa nhiều icon trái tim ♡, chèn tiền tố [Do_like_OSB] ngay trước [Bubble] (VD: [Do_like_OSB][Bubble] 1: ん…あっ♡ || *Ưm… a♡*).\n"
-        "- ĐỐI VỚI DÒNG [OSB]: Từ tượng thanh / cảm thán / rên rỉ tiếng Nhật ngoài nền tranh thì BỎ QUA, để trống sau dấu ||, KHÔNG dịch các từ này thành tiếng Việt.\n"
-        "- ĐỊNH DẠNG FONT CHỮ: Dùng *in nghiêng* cho từ tượng thanh, tiếng thở dâm, rên rỉ (*Chụt♡*, *Ưm...*); **in đậm** cho câu thét lớn quát tháo có dấu !! hoặc !?; ***vừa đậm vừa nghiêng*** cho tiếng hét lúc lên đỉnh cực khoái. Lời thoại trò chuyện bình thường KHÔNG bọc dấu * lung tung.\n\n"
+        f"{bubble_rule}"
+        "- ĐỐI VỚI DÒNG [OSB]: CHỈ BỎ QUA từ tượng thanh / cảm thán / rên rỉ ngắn ngoài nền tranh (để trống sau dấu ||). NẾU dòng [OSB] là LỜI THOẠI CÓ NGHĨA, câu giao tiếp, dẫn truyện, hoặc độc thoại dài ngoài khung tranh (chứa câu đàm thoại, số tiền, thông báo...): BẮT BUỘC PHẢI DỊCH ĐẦY ĐỦ sang tiếng Việt, TUYỆT ĐỐI KHÔNG ĐƯỢC để trống.\n"
+        f"{font_style_rule}\n"
         "Định dạng trả về bắt buộc:\n"
         "[tên_file]:\n"
         "[thẻ] [số_thứ_tự]: [tiếng gốc] || [bản dịch]\n\n"
@@ -3434,11 +3773,16 @@ def handle_batch_chat_check_and_fix(
     current_history: List[Any],
     selected_model: str,
     current_manual_txt: str,
+    thinking_level: str = None,
+    skip_bubble_sfx: bool = False,
 ):
     hist = list(current_history or [])
     session = get_batch_gemini_session()
     if selected_model and selected_model != session.current_model:
         session.set_model(selected_model)
+    if thinking_level:
+        session.set_thinking_level(thinking_level)
+    session.set_skip_bubble_sfx(bool(skip_bubble_sfx))
 
     combined_texts = []
     for turn in hist:
@@ -3454,20 +3798,24 @@ def handle_batch_chat_check_and_fix(
         current_merged_txt = "\n\n".join(combined_texts)
 
     if not current_merged_txt.strip():
-        session.push_notification("Không có nội dung dịch nào để kiểm tra. Hãy chạy dịch trước.", level="warning")
-        yield hist, "", "Không có nội dung dịch nào để kiểm tra. Hãy chạy dịch trước."
+        session.push_notification("No translation content to check. Please run translation first.", level="warning")
+        yield hist, "", "No translation content to check. Please run translation first."
         return
 
-    problems = find_problematic_lines(current_merged_txt)
+    problems = find_problematic_lines(current_merged_txt, skip_bubble_sfx=skip_bubble_sfx)
     if not problems:
-        session.push_notification("Đã quét xong: Toàn bộ bản dịch sạch sẽ, không sót chữ Hán/Nhật/Hàn nào!", level="info")
-        yield hist, "", "Đã kiểm tra: Không phát hiện câu nào sót chữ Hán/Nhật/Hàn hoặc chưa dịch."
+        session.push_notification("Scan complete: All translations are clean, no missing or raw Asian characters detected!", level="info")
+        yield hist, "", "Check complete: No missing translations or untranslated Asian characters found."
         return
 
     auto_fix_items = problems[:25]
     problem_count = len(problems)
     fix_req_label = f"[Check & Fix] Found {problem_count} lines to fix"
-    fix_prompt = build_check_and_fix_prompt(auto_fix_items)
+    fix_prompt = build_check_and_fix_prompt(
+        auto_fix_items,
+        enable_do_like_osb=getattr(session, "enable_do_like_osb", False),
+        skip_bubble_sfx=skip_bubble_sfx,
+    )
 
     t_fix = time.time()
     clock_fix = time.strftime("%H:%M:%S")
@@ -3475,7 +3823,7 @@ def handle_batch_chat_check_and_fix(
     yield hist, "", f"Fixing {len(auto_fix_items)}/{problem_count} lines on `{session.current_model}` (Started: {clock_fix})..."
 
     try:
-        for status_info, fix_model_text in session.send_message_stream(fix_prompt):
+        for status_info, fix_model_text in session.send_message_stream(fix_prompt, expect_translation=True):
             if fix_model_text is not None:
                 fix_elapsed = round(time.time() - t_fix, 1)
                 hist[-1] = [fix_req_label, fix_model_text]
@@ -3488,12 +3836,21 @@ def handle_batch_chat_check_and_fix(
         yield hist, "", f"**Error: {str(e)}**"
 
 
-def handle_batch_chat_quick_check_role(current_history: List[Any], selected_model: str):
+def handle_batch_chat_quick_check_role(
+    current_history: List[Any],
+    selected_model: str,
+    thinking_level: str = None,
+):
     prompt = (
         "Hãy kiểm tra và tóm tắt lại bảng quy ước xưng hô của các nhân vật đã xuất hiện trong truyện (Ai xưng gì với ai).\n"
         "Đặc biệt rà soát: Có câu nào bị xưng hô nhầm ngôi, câu nào tự ý dịch các hậu tố danh xưng (-san, -kun, -chan, -senpai...) hay từ 'Sensei' sang tiếng Việt không?"
     )
-    yield from handle_batch_chat_send(prompt, current_history, selected_model)
+    yield from handle_batch_chat_send(
+        prompt,
+        current_history,
+        selected_model,
+        thinking_level=thinking_level,
+    )
 
 
 def handle_batch_chat_apply(current_history: List[Any], current_manual_txt: str):
@@ -3512,7 +3869,7 @@ def handle_batch_chat_apply(current_history: List[Any], current_manual_txt: str)
     return updated_txt, status_md
 
 
-def handle_batch_chat_reset(selected_model: str):
+def handle_batch_chat_reset(selected_model: str, thinking_level: str = None):
     session = get_batch_gemini_session()
     session.reset()
     try:
@@ -3522,7 +3879,9 @@ def handle_batch_chat_reset(selected_model: str):
         pass
     if selected_model:
         session.set_model(selected_model)
-    session.push_notification("Session reset thành công", level="info")
+    if thinking_level:
+        session.set_thinking_level(thinking_level)
+    session.push_notification("Session reset successfully", level="info")
     return [], session.get_status_html()
 
 

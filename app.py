@@ -1,5 +1,10 @@
 import argparse
 import os
+import warnings
+
+# Suppress Gradio Chatbot deprecation warnings
+warnings.filterwarnings("ignore", category=UserWarning, module="gradio.*", message=".*format for chatbot messages is deprecated.*")
+warnings.filterwarnings("ignore", category=UserWarning, module="gradio.*", message=".*You have not specified a value for the `type` parameter.*")
 
 # Suppress OpenBLAS NUM_THREADS warnings on machines with >24 logical cores.
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "24")

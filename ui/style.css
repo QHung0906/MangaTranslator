@@ -856,6 +856,14 @@ details.cluster-details-accordion[open] summary.cluster-summary-bar {
     transition: background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease !important;
 }
 
+/* Triệt tiêu con trỏ text nhấp nháy cho dropdown Model & Thinking Level */
+#batch_chat_model_selector input,
+#batch_chat_thinking_level input {
+    caret-color: transparent !important;
+    cursor: pointer !important;
+    user-select: none !important;
+}
+
 
 
 

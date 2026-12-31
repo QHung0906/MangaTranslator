@@ -1,15 +1,24 @@
 import functools
 from pathlib import Path
 from typing import Any
+import warnings
+
+# Suppress Gradio Chatbot deprecation warnings
+warnings.filterwarnings("ignore", category=UserWarning, module="gradio.*", message=".*format for chatbot messages is deprecated.*")
+warnings.filterwarnings("ignore", category=UserWarning, module="gradio.*", message=".*You have not specified a value for the `type` parameter.*")
 
 import gradio as gr
 
+from core.services.gemini_session_manager import AVAILABLE_CHAT_MODELS
 from core.text.text_processing import text_layout_control_interactivity
 from utils.model_metadata import (
     FLUX_SDCPP_DIFFUSION_QUANTS,
+    KLEIN_PIPELINE_METHODS,
     flux_sdcpp_text_encoder_default,
     flux_sdcpp_text_encoder_quants,
     flux_sdcpp_valid_text_encoder_quant,
+    flux_steps_fixed,
+    flux_steps_range,
     flux_valid_backend,
 )
 
@@ -30,6 +39,13 @@ _FLUX_BACKEND_CHOICES_KONTEXT = [
     ("SDNQ", "sdnq"),
     ("Nunchaku (CUDA)", "nunchaku"),
 ]
+_FLUX_BACKEND_CHOICES_FLUX3 = [
+    ("sd.cpp", "sdcpp"),
+    ("SDNQ", "sdnq"),
+]
+_FLUX_BACKEND_CHOICES_SDCPP_ONLY = [
+    ("sd.cpp", "sdcpp"),
+]
 _FLUX_BACKEND_CHOICES_DEFAULT = [
     ("SDNQ", "sdnq"),
     ("Cloudflare Workers AI", "cloudflare"),
@@ -44,12 +60,22 @@ def _flux_backend_choices(method: str):
         return _FLUX_BACKEND_CHOICES_REMOTE_ONLY
     if method == "flux_kontext":
         return _FLUX_BACKEND_CHOICES_KONTEXT
+    if method in ("flux3_klein", "qwen_image_2_1_turbo"):
+        return _FLUX_BACKEND_CHOICES_FLUX3
+    if method == "fibo2_edit_turbo":
+        return _FLUX_BACKEND_CHOICES_SDCPP_ONLY
+    if method in ("lama_manga", "opencv", "none"):
+        return _FLUX_BACKEND_CHOICES_KLEIN
     return _FLUX_BACKEND_CHOICES_DEFAULT
 
 
 _INPAINTING_METHOD_CHOICES_LOCAL = [
-    ("Flux.2 Klein 9B", "flux_klein_9b"),
+    ("LaMa Manga (<0.5GB VRAM, Fast)", "lama_manga"),
+    ("Flux.3 Image Klein", "flux3_klein"),
     ("Flux.2 Klein 4B", "flux_klein_4b"),
+    ("Flux.2 Klein 9B", "flux_klein_9b"),
+    ("Fibo 2.0 Edit Turbo", "fibo2_edit_turbo"),
+    ("Qwen-Image 2.1 Turbo", "qwen_image_2_1_turbo"),
     ("Flux.1 Kontext (12B)", "flux_kontext"),
     ("OpenCV", "opencv"),
     ("None (text background)", "none"),
@@ -93,8 +119,10 @@ def _compute_outside_text_control_states(
     is_colab = valid_backend == "remote_colab"
     is_opencv = method == "opencv"
     is_none = method == "none"
-    is_no_flux = is_opencv or is_none
+    is_lama = method == "lama_manga"
+    is_no_flux = is_opencv or is_none or is_lama
     is_kontext = method == "flux_kontext"
+    is_klein_family = method in KLEIN_PIPELINE_METHODS
     is_klein = method in ("flux_klein_9b", "flux_klein_4b")
     is_dev = method == "flux_dev"
     is_sd_inpaint = method == "sd_inpainting"
@@ -161,11 +189,18 @@ def _compute_outside_text_control_states(
             value=lum_interactive,
         )
     else:
-        if is_klein:
+        default_steps, max_steps = flux_steps_range(method)
+        if flux_steps_fixed(method):
+            steps_update = gr.update(
+                interactive=False,
+                maximum=max_steps,
+                value=default_steps,
+            )
+        elif is_klein_family:
             steps_update = gr.update(
                 interactive=True,
-                maximum=12,
-                value=4 if current_steps > 12 else current_steps,
+                maximum=max_steps,
+                value=default_steps if current_steps > max_steps else current_steps,
             )
         elif is_kontext:
             steps_update = gr.update(
@@ -178,10 +213,10 @@ def _compute_outside_text_control_states(
 
         seed_update = gr.update(interactive=True)
         group_regions_update = gr.update(visible=True, interactive=True)
-        upscale_update = gr.update(visible=True, interactive=is_klein)
-        lum_interactive = is_klein
+        upscale_update = gr.update(visible=True, interactive=is_klein_family)
+        lum_interactive = is_klein_family
         lum_update = gr.update(
-            visible=is_klein,
+            visible=is_klein_family,
             interactive=lum_interactive,
         )
 
@@ -205,7 +240,7 @@ def _compute_outside_text_control_states(
         "group_regions_update": group_regions_update,
         "upscale_update": upscale_update,
         "lum_update": lum_update,
-        "inpaint_colored_bubbles_interactive": not is_no_flux,
+        "inpaint_colored_bubbles_interactive": not is_none,
     }
 
 
@@ -457,6 +492,70 @@ js_reset_status_height = """
 """
 
 
+def _test_colab_connection_handler(
+    url: str,
+    inpaint_method: str = "flux_klein_4b",
+    gist_id: str = "",
+    token: str = "",
+) -> tuple[str, str]:
+    import html
+    from core.image.cluster_renderer import render_cluster_status_table, parse_cluster_urls
+    from core.image.remote_client import (
+        merge_cluster_urls,
+        get_runtime_gist_urls,
+        set_runtime_gist_urls,
+        RemoteClientManager,
+    )
+    from core.services.gist_sync import fetch_gist_cloudflare_url
+
+    gist_status_html = ""
+    if gist_id and str(gist_id).strip():
+        ok, gist_urls, err = fetch_gist_cloudflare_url(
+            str(gist_id).strip(),
+            str(token).strip() if token else "",
+            timeout=5.0,
+        )
+        if ok:
+            parsed_gist = parse_cluster_urls(gist_urls)
+            set_runtime_gist_urls(parsed_gist)
+            summary_urls = ", ".join(parsed_gist) if len(parsed_gist) <= 2 else f"{len(parsed_gist)} URLs"
+            gist_status_html = (
+                f"<div style='color:var(--color-success, #10b981);font-size:0.85em;margin-top:4px;'>"
+                f"Successfully synced: <code>{html.escape(summary_urls)}</code> (Active in cluster)</div>"
+            )
+        else:
+            gist_status_html = (
+                f"<div style='color:var(--color-error, #f43f5e);font-size:0.85em;margin-top:4px;'>"
+                f"Failed to sync: {html.escape(str(err))}</div>"
+            )
+
+    urls = merge_cluster_urls(url, get_runtime_gist_urls())
+    if not urls:
+        return render_cluster_status_table(""), gist_status_html
+
+    try:
+        client = RemoteClientManager(server_url="\n".join(urls))
+        ok, msg = client.test_connection(target_model=inpaint_method)
+
+        test_results = {}
+        lines = [line.strip() for line in msg.splitlines() if line.strip()]
+        for line in lines:
+            for u in urls:
+                clean_u_stem = u.replace("http://", "").replace("https://", "").rstrip("/")
+                if clean_u_stem in line:
+                    is_online = "✅" in line or "online" in line.lower()
+                    detail = line.split(":", 1)[-1].strip() if ":" in line else line
+                    test_results[u] = (is_online, detail)
+                    break
+
+        if len(urls) == 1 and not test_results:
+            test_results[urls[0]] = (ok, msg.replace("✅", "").replace("❌", "").strip())
+
+        return render_cluster_status_table(urls, test_results), gist_status_html
+    except Exception as e:
+        err_map = {u: (False, str(e)) for u in urls}
+        return render_cluster_status_table(urls, err_map), gist_status_html
+
 
 def create_layout(
     models_dir: Path, fonts_base_dir: Path, target_device: Any
@@ -620,37 +719,46 @@ def create_layout(
                                 visible=False,
                             )
                         with gr.Accordion(
-                            "Gemini AI Assistant",
+                            "AI Assistant",
                             open=True,
                             elem_id="batch_ai_assistant_accordion",
                             visible=saved_settings.get("manual_json_translation", False),
                         ) as batch_ai_assistant_accordion:
                             with gr.Row():
                                 batch_chat_model_selector = gr.Dropdown(
-                                    label="Gemini Model",
-                                    choices=[
-                                        "gemini-3.8-flash",
-                                        "gemini-3.7-flash",
-                                        "gemini-3.6-flash",
-                                        "gemini-3.5-flash",
-                                        "gemini-3.5-flash-lite",
-                                        "gemini-3.1-flash-lite",
-                                        "gemini-3-flash",
-                                        "gemini-2.5-flash",
-                                        "gemini-2.5-flash-lite",
-                                        "gemini-2.5-pro",
-                                    ],
-                                    value="gemini-3.8-flash",
+                                    label="Model",
+                                    choices=AVAILABLE_CHAT_MODELS,
+                                    value=saved_settings.get("batch_chat_model", "gemini-3.8-flash"),
                                     scale=2,
                                     interactive=True,
+                                    filterable=False,
+                                    elem_id="batch_chat_model_selector",
+                                )
+                                batch_chat_thinking_level = gr.Dropdown(
+                                    label="Thinking Level",
+                                    choices=[
+                                        "minimal",
+                                        "low",
+                                        "medium",
+                                        "high",
+                                        "xhigh",
+                                        "none",
+                                    ],
+                                    value=saved_settings.get("batch_chat_thinking_level", "minimal"),
+                                    scale=1,
+                                    interactive=True,
+                                    filterable=False,
+                                    elem_id="batch_chat_thinking_level",
                                 )
                                 with gr.Column(scale=3):
+                                    initial_model = saved_settings.get("batch_chat_model", "gemini-3.8-flash")
+                                    initial_thinking = saved_settings.get("batch_chat_thinking_level", "minimal")
                                     batch_chat_status = gr.HTML(
-                                        value='<div class="toast-stack-container"><div class="toast-model-header"><strong>Model:</strong> <span class="toast-model-code">gemini-3.8-flash</span></div></div>',
+                                        value=f'<div class="toast-stack-container"><div class="toast-model-header"><strong>Model:</strong> <span class="toast-model-code">{initial_model} [{initial_thinking}]</span></div></div>',
                                         elem_id="batch_chat_status",
                                     )
                             batch_chat_history = gr.Chatbot(
-                                label="Gemini Chat",
+                                label="Chat",
                                 height=380,
                                 elem_id="batch_chat_history",
                             )
@@ -675,6 +783,13 @@ def create_layout(
                                     label="Pages / Batch",
                                     scale=1,
                                     elem_id="batch_chat_chunk_size",
+                                )
+                                batch_chat_skip_bubble_sfx = gr.Checkbox(
+                                    label="Skip SFX & Moans in Bubbles",
+                                    value=bool(saved_settings.get("batch_chat_skip_bubble_sfx", False)),
+                                    info="Leave blank (|| ) for moaning and SFX in [Bubble]",
+                                    scale=1,
+                                    elem_id="batch_chat_skip_bubble_sfx",
                                 )
                             with gr.Row(elem_id="batch_chat_actions_row"):
                                 batch_chat_quick_check_role_btn = gr.Button("Check Addressing", variant="secondary", scale=2, elem_id="batch_chat_quick_check_role_btn")
@@ -865,7 +980,7 @@ def create_layout(
                                 label="Bubble Detector Model",
                                 info=(
                                     "Primary bubble detector model: yolo_1 (Manga8), yolo_2 (Manga109), "
-                                    "rtdetr (RT-DETR-v2 Transformer - khuyên dùng)."
+                                    "rtdetr (RT-DETR-v2 Transformer - Recommended)."
                                 ),
                             )
                             confidence = gr.Slider(
@@ -979,6 +1094,17 @@ def create_layout(
                                 info=(
                                     "Shrink the threshold ROI inward by N pixels before fill. "
                                     "Lower helps clean edge-hugging text; higher preserves outlines."
+                                ),
+                            )
+                            _text_segmentation = saved_settings.get(
+                                "text_segmentation", True
+                            )
+                            text_segmentation = gr.Checkbox(
+                                value=_text_segmentation,
+                                label="Use Glyph Segmentation Model (SAM-TS-L)",
+                                info=(
+                                    "Use SAM-TS-L to generate glyph-level masks for text, cleanly erasing text touching bubble borders, "
+                                    "restricting OSB inpainting strictly to glyph boundaries, and optimizing slanted text detection."
                                 ),
                             )
 
@@ -1654,6 +1780,16 @@ def create_layout(
                                     "the same text multiple times. Disable if encountering issues."
                                 ),
                             )
+                            enable_do_like_osb = gr.Checkbox(
+                                value=saved_settings.get(
+                                    "enable_do_like_osb", False
+                                ),
+                                label="Enable [Do_like_OSB] Stylized Bubbles",
+                                info=(
+                                    "Allow LLM to tag stylized / moan speech bubbles with [Do_like_OSB] and use "
+                                    "Bbox Fallback instead of mask contour during rendering. Keep disabled for standard bubble rendering."
+                                ),
+                            )
                             upscale_method = gr.Radio(
                                 choices=[
                                     ("Model", "model"),
@@ -1726,7 +1862,7 @@ def create_layout(
                             max_font_size = gr.Slider(
                                 5,
                                 50,
-                                value=saved_settings.get("max_font_size", 16),
+                                value=saved_settings.get("max_font_size", 32),
                                 step=1,
                                 label="Max Font Size (px)",
                                 info="The largest font size the renderer will attempt to use.",
@@ -1738,6 +1874,15 @@ def create_layout(
                                 step=1,
                                 label="Min Font Size (px)",
                                 info="The smallest font size the renderer will attempt to use before giving up.",
+                            )
+                            auto_font_size = gr.Checkbox(
+                                value=saved_settings.get("auto_font_size", True),
+                                label="Auto Font Size",
+                                info=(
+                                    "Match each page's speech bubble font size to its original "
+                                    "lettering, within the Min and Max Font Size limits. Disable to "
+                                    "use the largest size that fits each bubble."
+                                ),
                             )
                             line_spacing_mult = gr.Slider(
                                 0.5,
@@ -1958,6 +2103,15 @@ def create_layout(
                                         "Restricts OSB text detection to 'text_free' "
                                         "detections from the RT-DETR model (narration-style "
                                         "text blocks), ignoring stray SFX and other detections."
+                                    ),
+                                )
+                                outside_text_osb_recover_missed_text = gr.Checkbox(
+                                    value=saved_settings.get(
+                                        "outside_text_osb_recover_missed_text", False
+                                    ),
+                                    label="Recover Missed OSB Text (Hi-SAM)",
+                                    info=(
+                                        "Use Hi-SAM glyph grouping to recover outside text missed by primary detector. Keep OFF for stable Manual TXT workflow."
                                     ),
                                 )
                                 outside_text_min_area_ignore_ratio_percent = gr.Slider(
@@ -2190,20 +2344,12 @@ def create_layout(
                                                 interactive=True,
                                                 elem_id="outside_text_gist_github_token",
                                             )
-                                        with gr.Row():
-                                            outside_text_gist_sync_enabled = gr.Checkbox(
-                                                label="Auto-sync URL before translation",
-                                                value=saved_settings.get("outside_text_gist_sync_enabled", False),
-                                                scale=7,
-                                                interactive=True,
-                                                elem_id="outside_text_gist_sync_enabled",
-                                            )
-                                            gist_sync_now_btn = gr.Button(
-                                                "Sync Now",
-                                                size="sm",
-                                                scale=3,
-                                                elem_id="gist_sync_now_btn",
-                                            )
+                                        outside_text_gist_sync_enabled = gr.Checkbox(
+                                            label="Auto-sync URL before translation",
+                                            value=saved_settings.get("outside_text_gist_sync_enabled", False),
+                                            interactive=True,
+                                            elem_id="outside_text_gist_sync_enabled",
+                                        )
                                         gist_sync_status = gr.HTML(
                                             value="",
                                             elem_id="gist_sync_status",
@@ -2416,6 +2562,17 @@ def create_layout(
                                         and not _is_cf
                                     ),
                                 )
+                                outside_text_flux_preserve_art = gr.Checkbox(
+                                    value=saved_settings.get(
+                                        "outside_text_flux_preserve_art", True
+                                    ),
+                                    label="Preserve Artwork Around OSB Text",
+                                    info=(
+                                        "Use Hi-SAM glyph composite to only paste inpaint onto text strokes, preserving 100% of surrounding artwork."
+                                    ),
+                                    visible=_is_flux_for_klein_options,
+                                    interactive=(_initial_method not in ("opencv", "none")),
+                                )
                                 outside_text_seed = gr.Number(
                                     value=saved_settings.get("outside_text_seed", 1),
                                     label="Seed",
@@ -2428,7 +2585,7 @@ def create_layout(
                                 )
                                 inpaint_colored_bubbles = gr.Checkbox(
                                     value=saved_settings.get(
-                                        "inpaint_colored_bubbles", False
+                                        "inpaint_colored_bubbles", True
                                     ),
                                     label="Use Flux to Inpaint Colored Bubbles",
                                     info=(
@@ -2796,6 +2953,7 @@ def create_layout(
             use_otsu_threshold,
             inpaint_colored_bubbles,
             roi_shrink_px,
+            text_segmentation,
             provider_selector,
             google_api_key,
             openai_api_key,
@@ -2822,6 +2980,7 @@ def create_layout(
             ocr_method_radio,
             max_font_size,
             min_font_size,
+            auto_font_size,
             line_spacing_mult,
             use_subpixel_rendering,
             font_hinting,
@@ -2850,6 +3009,7 @@ def create_layout(
             verbosity_dropdown,
             send_full_page_context,
             whiteout_conjoined_bubbles,
+            enable_do_like_osb,
             upscale_method,
             bubble_min_side_pixels,
             context_image_max_side_pixels,
@@ -2883,8 +3043,10 @@ def create_layout(
             outside_text_flux_upscale_small_crops,
             outside_text_flux_group_regions,
             outside_text_flux_residual_diff_threshold,
+            outside_text_flux_preserve_art,
             outside_text_osb_confidence,
             outside_text_osb_text_free_only,
+            outside_text_osb_recover_missed_text,
             outside_text_min_area_ignore_ratio_percent,
             outside_text_enable_page_number_filtering,
             outside_text_page_filter_margin_threshold,
@@ -2922,6 +3084,8 @@ def create_layout(
             batch_previous_context_text_count,
             manual_json_translation,
             batch_chat_chunk_size,
+            batch_chat_model_selector,
+            batch_chat_thinking_level,
             outside_text_gist_sync_enabled,
             outside_text_gist_id,
             outside_text_gist_github_token,
@@ -2941,6 +3105,7 @@ def create_layout(
             use_otsu_threshold,
             inpaint_colored_bubbles,
             roi_shrink_px,
+            text_segmentation,
             provider_selector,
             google_api_key,
             openai_api_key,
@@ -2967,6 +3132,7 @@ def create_layout(
             ocr_method_radio,
             max_font_size,
             min_font_size,
+            auto_font_size,
             line_spacing_mult,
             use_subpixel_rendering,
             font_hinting,
@@ -2996,6 +3162,7 @@ def create_layout(
             config_status,
             send_full_page_context,
             whiteout_conjoined_bubbles,
+            enable_do_like_osb,
             upscale_method,
             bubble_min_side_pixels,
             context_image_max_side_pixels,
@@ -3029,8 +3196,10 @@ def create_layout(
             outside_text_flux_upscale_small_crops,
             outside_text_flux_group_regions,
             outside_text_flux_residual_diff_threshold,
+            outside_text_flux_preserve_art,
             outside_text_osb_confidence,
             outside_text_osb_text_free_only,
+            outside_text_osb_recover_missed_text,
             outside_text_min_area_ignore_ratio_percent,
             outside_text_enable_page_number_filtering,
             outside_text_page_filter_margin_threshold,
@@ -3082,6 +3251,7 @@ def create_layout(
             use_otsu_threshold,
             inpaint_colored_bubbles,
             roi_shrink_px,
+            text_segmentation,
             provider_selector,
             google_api_key,
             openai_api_key,
@@ -3112,6 +3282,7 @@ def create_layout(
             font_dropdown,
             max_font_size,
             min_font_size,
+            auto_font_size,
             line_spacing_mult,
             use_subpixel_rendering,
             font_hinting,
@@ -3134,6 +3305,7 @@ def create_layout(
             verbosity_dropdown,
             send_full_page_context,
             whiteout_conjoined_bubbles,
+            enable_do_like_osb,
             upscale_method,
             bubble_min_side_pixels,
             context_image_max_side_pixels,
@@ -3165,8 +3337,10 @@ def create_layout(
             outside_text_flux_upscale_small_crops,
             outside_text_flux_group_regions,
             outside_text_flux_residual_diff_threshold,
+            outside_text_flux_preserve_art,
             outside_text_osb_confidence,
             outside_text_osb_text_free_only,
+            outside_text_osb_recover_missed_text,
             outside_text_min_area_ignore_ratio_percent,
             outside_text_enable_page_number_filtering,
             outside_text_page_filter_margin_threshold,
@@ -3230,6 +3404,7 @@ def create_layout(
             use_otsu_threshold,
             inpaint_colored_bubbles,
             roi_shrink_px,
+            text_segmentation,
             provider_selector,
             google_api_key,
             openai_api_key,
@@ -3260,6 +3435,7 @@ def create_layout(
             font_dropdown,
             max_font_size,
             min_font_size,
+            auto_font_size,
             line_spacing_mult,
             use_subpixel_rendering,
             font_hinting,
@@ -3282,6 +3458,7 @@ def create_layout(
             verbosity_dropdown,
             send_full_page_context,
             whiteout_conjoined_bubbles,
+            enable_do_like_osb,
             upscale_method,
             bubble_min_side_pixels,
             context_image_max_side_pixels,
@@ -3313,8 +3490,10 @@ def create_layout(
             outside_text_flux_upscale_small_crops,
             outside_text_flux_group_regions,
             outside_text_flux_residual_diff_threshold,
+            outside_text_flux_preserve_art,
             outside_text_osb_confidence,
             outside_text_osb_text_free_only,
+            outside_text_osb_recover_missed_text,
             outside_text_min_area_ignore_ratio_percent,
             outside_text_enable_page_number_filtering,
             outside_text_page_filter_margin_threshold,
@@ -3999,40 +4178,47 @@ def create_layout(
             queue=False,
         )
 
-        def _test_colab_connection_handler(url: str, inpaint_method: str = "flux_klein_4b"):
-            from core.image.cluster_renderer import render_cluster_status_table
-            from core.image.remote_client import merge_cluster_urls, get_runtime_gist_urls
-            urls = merge_cluster_urls(url, get_runtime_gist_urls())
-            if not urls:
-                return render_cluster_status_table("")
-            try:
-                from core.image.remote_client import RemoteClientManager
-                client = RemoteClientManager(server_url="\n".join(urls))
-                ok, msg = client.test_connection(target_model=inpaint_method)
+        def _update_recovery_interactivity(
+            text_free_only: bool, text_seg: bool
+        ):
+            return gr.update(interactive=bool(text_seg) and not text_free_only)
 
-                test_results = {}
-                lines = [line.strip() for line in msg.splitlines() if line.strip()]
-                for line in lines:
-                    for u in urls:
-                        clean_u_stem = u.replace("http://", "").replace("https://", "").rstrip("/")
-                        if clean_u_stem in line:
-                            is_online = "✅" in line or "online" in line.lower()
-                            detail = line.split(":", 1)[-1].strip() if ":" in line else line
-                            test_results[u] = (is_online, detail)
-                            break
+        for control in (
+            outside_text_osb_text_free_only,
+            text_segmentation,
+        ):
+            control.change(
+                fn=_update_recovery_interactivity,
+                inputs=[
+                    outside_text_osb_text_free_only,
+                    text_segmentation,
+                ],
+                outputs=[outside_text_osb_recover_missed_text],
+                queue=False,
+            )
 
-                if len(urls) == 1 and not test_results:
-                    test_results[urls[0]] = (ok, msg.replace("✅", "").replace("❌", "").strip())
+        def _update_preserve_art_interactivity(text_seg: bool, method: str):
+            if method == "lama_manga" and text_seg:
+                return gr.update(interactive=False, value=True)
+            interactive = method not in ("opencv", "none", "lama_manga") and bool(text_seg)
+            return gr.update(interactive=interactive)
 
-                return render_cluster_status_table(urls, test_results)
-            except Exception as e:
-                err_map = {u: (False, str(e)) for u in urls}
-                return render_cluster_status_table(urls, err_map)
+        text_segmentation.change(
+            fn=_update_preserve_art_interactivity,
+            inputs=[text_segmentation, outside_text_inpainting_method],
+            outputs=[outside_text_flux_preserve_art],
+            queue=False,
+        )
 
         test_colab_connection_btn.click(
             fn=_test_colab_connection_handler,
-            inputs=[outside_text_colab_server_url, outside_text_inpainting_method],
-            outputs=[colab_connection_status],
+            inputs=[
+                outside_text_colab_server_url,
+                outside_text_inpainting_method,
+                outside_text_gist_id,
+                outside_text_gist_github_token,
+            ],
+            outputs=[colab_connection_status, gist_sync_status],
             queue=False,
         )
 
@@ -4044,37 +4230,6 @@ def create_layout(
             ),
             inputs=[outside_text_colab_server_url],
             outputs=[colab_connection_status],
-            queue=False,
-        )
-
-        def _on_gist_sync_click(gist_id: str, token: str, inpaint_method: str = "flux_klein_4b", current_url: str = ""):
-            import html
-            from core.services.gist_sync import fetch_gist_cloudflare_url
-            from core.image.cluster_renderer import parse_cluster_urls
-            from core.image.remote_client import set_runtime_gist_urls
-
-            ok, urls, err = fetch_gist_cloudflare_url(gist_id, token)
-            if not ok:
-                err_html = f"<div style='color:var(--color-error, #f43f5e);font-size:0.85em;margin-top:4px;'>Failed to sync: {err}</div>"
-                return gr.update(), err_html, gr.update()
-
-            parsed_gist = parse_cluster_urls(urls)
-            set_runtime_gist_urls(parsed_gist)
-
-            summary_urls = ", ".join(parsed_gist) if len(parsed_gist) <= 2 else f"{len(parsed_gist)} URLs"
-            succ_html = (
-                f"<div style='color:var(--color-success, #10b981);font-size:0.85em;margin-top:4px;'>"
-                f"Successfully synced: <code>{html.escape(summary_urls)}</code> (Active in cluster)</div>"
-            )
-            # Re-test connection for the combined cluster (textarea manual IPs + dynamic Gist workers)
-            status_html = _test_colab_connection_handler(current_url, inpaint_method)
-            # Retain the user's manual/persistent IPs in the textarea without modification
-            return gr.update(), succ_html, status_html
-
-        gist_sync_now_btn.click(
-            fn=_on_gist_sync_click,
-            inputs=[outside_text_gist_id, outside_text_gist_github_token, outside_text_inpainting_method, outside_text_colab_server_url],
-            outputs=[outside_text_colab_server_url, gist_sync_status, colab_connection_status],
             queue=False,
         )
 
@@ -4465,19 +4620,29 @@ def create_layout(
             inputs=[batch_chat_model_selector],
             outputs=[batch_chat_status],
         )
+        batch_chat_thinking_level.change(
+            fn=callbacks.handle_batch_chat_thinking_level_change,
+            inputs=[batch_chat_thinking_level],
+            outputs=[batch_chat_status],
+        )
+        batch_chat_skip_bubble_sfx.change(
+            fn=callbacks.handle_batch_chat_skip_bubble_sfx_change,
+            inputs=[batch_chat_skip_bubble_sfx],
+            outputs=[batch_chat_status],
+        )
         batch_chat_init_event = batch_chat_init_btn.click(
             fn=callbacks.handle_batch_chat_init,
-            inputs=[batch_manual_txt_editor, batch_chat_history, batch_chat_model_selector],
+            inputs=[batch_manual_txt_editor, batch_chat_history, batch_chat_model_selector, batch_chat_thinking_level, batch_chat_skip_bubble_sfx],
             outputs=[batch_chat_history, batch_chat_status],
         )
         batch_chat_send_event = batch_chat_send_btn.click(
             fn=callbacks.handle_batch_chat_send,
-            inputs=[batch_chat_input, batch_chat_history, batch_chat_model_selector],
+            inputs=[batch_chat_input, batch_chat_history, batch_chat_model_selector, batch_chat_thinking_level],
             outputs=[batch_chat_history, batch_chat_input, batch_chat_status],
         )
         batch_chat_submit_event = batch_chat_input.submit(
             fn=callbacks.handle_batch_chat_send,
-            inputs=[batch_chat_input, batch_chat_history, batch_chat_model_selector],
+            inputs=[batch_chat_input, batch_chat_history, batch_chat_model_selector, batch_chat_thinking_level],
             outputs=[batch_chat_history, batch_chat_input, batch_chat_status],
         )
         batch_chat_auto_all_event = batch_chat_auto_all_btn.click(
@@ -4487,17 +4652,19 @@ def create_layout(
                 batch_chat_history,
                 batch_chat_model_selector,
                 batch_chat_chunk_size,
+                batch_chat_thinking_level,
+                batch_chat_skip_bubble_sfx,
             ],
             outputs=[batch_chat_history, batch_chat_input, batch_chat_status],
         )
         batch_chat_quick_check_role_event = batch_chat_quick_check_role_btn.click(
             fn=callbacks.handle_batch_chat_quick_check_role,
-            inputs=[batch_chat_history, batch_chat_model_selector],
+            inputs=[batch_chat_history, batch_chat_model_selector, batch_chat_thinking_level],
             outputs=[batch_chat_history, batch_chat_input, batch_chat_status],
         )
         batch_chat_check_and_fix_event = batch_chat_check_and_fix_btn.click(
             fn=callbacks.handle_batch_chat_check_and_fix,
-            inputs=[batch_chat_history, batch_chat_model_selector, batch_manual_txt_editor],
+            inputs=[batch_chat_history, batch_chat_model_selector, batch_manual_txt_editor, batch_chat_thinking_level, batch_chat_skip_bubble_sfx],
             outputs=[batch_chat_history, batch_chat_input, batch_chat_status],
         )
         batch_chat_cancel_btn.click(
@@ -4520,7 +4687,7 @@ def create_layout(
         )
         batch_chat_reset_btn.click(
             fn=callbacks.handle_batch_chat_reset,
-            inputs=[batch_chat_model_selector],
+            inputs=[batch_chat_model_selector, batch_chat_thinking_level],
             outputs=[batch_chat_history, batch_chat_status],
             cancels=[
                 batch_chat_init_event,
