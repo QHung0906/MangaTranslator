@@ -286,7 +286,7 @@ def _build_system_prompt_translation(
 - **Fidelity:** Focus on intent; translate functionally rather than literally.
 - **Conciseness:** Keep translations idiomatic and concise.
 - **Emphasis:** If the source text is visually emphasized (bold, slanted, etc.), mirror that emphasis using the STYLING GUIDE.
-- **Punctuation:** Replace ellipses (e.g., "…") with consecutive periods (e.g., "...").
+- **Punctuation:** Replace ellipses (e.g., "…") with consecutive periods (e.g., "...") and full-width tildes ("～", "〜") with "~". Keep dashes and colons faithful to the source—do not add ellipses, dashes, or colons that the source does not have.
 - **Quotes:** Do not wrap the translated text in quotation marks unless they are explicitly present in the source text.
 - **Text Types:**
   - **Spoken Dialogue/Internal Monologue:** Translate naturally, matching the character's personality.
@@ -1639,6 +1639,31 @@ dont translate ぼそ ぼそ ぼそ, dont translate w as lol or kkk
 when you see teach or teacher just translate sensei, it's will be much better"""
 
 
+def _is_no_space_language(language: Optional[str]) -> bool:
+    lang_clean = (language or "").strip().lower()
+    primary_code = lang_clean.split("-")[0].split("_")[0]
+    no_space_keywords = ("japanese", "chinese", "mandarin", "cantonese")
+    no_space_codes = {"ja", "zh", "jpn", "chi", "zho"}
+    return bool(
+        any(kw in lang_clean for kw in no_space_keywords)
+        or primary_code in no_space_codes
+    )
+
+
+def _normalize_translation_punctuation(text: str, output_language: str) -> str:
+    """Normalize CJK ellipsis and full-width tilde for non-CJK target fonts."""
+    if not text or text == "[OCR FAILED]" or text.startswith("["):
+        return text
+    if _is_no_space_language(output_language):
+        return text
+    return (
+        text.replace("…", "...")
+        .replace("‥", "..")
+        .replace("～", "~")
+        .replace("〜", "~")
+    )
+
+
 def _get_effective_special_instructions(
     output_language: str,
     special_instructions: Optional[str],
@@ -2266,7 +2291,9 @@ The target language is {output_language}. Use the appropriate translation approa
                 )
                 combined_results.append("[OCR FAILED]")
         else:
-            combined_results.append(final_translations[i])
+            combined_results.append(
+                _normalize_translation_punctuation(final_translations[i], output_language)
+            )
 
     if cache_key:
         cache = get_cache()
@@ -2627,6 +2654,10 @@ For each image, you must perform two steps:
                     ocr_texts.append("[OCR FAILED]")
                     translations.append(line)
 
+            translations = [
+                _normalize_translation_punctuation(t, output_language)
+                for t in translations
+            ]
             cache.set_translation(cache_key, translations, ocr_texts=ocr_texts)
             if ocr_texts_output is not None:
                 ocr_texts_output.extend(ocr_texts)
