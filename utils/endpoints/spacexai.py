@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 import requests
 
 from utils.exceptions import TranslationError, ValidationError
+from utils.endpoints._http import RETRY_STATUSES
 from utils.logging import log_message
 
 
@@ -195,9 +196,9 @@ def call_xai_endpoint(
             status_code = e.response.status_code
             error_text = e.response.text[:500]
 
-            if status_code == 429 and attempt < max_retries:
+            if status_code in RETRY_STATUSES and attempt < max_retries:
                 log_message(
-                    f"Rate limited, retrying in {current_delay:.1f}s", verbose=debug
+                    f"HTTP {status_code}, retrying in {current_delay:.1f}s", verbose=debug
                 )
                 time.sleep(current_delay)
                 continue

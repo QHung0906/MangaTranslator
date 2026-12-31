@@ -165,6 +165,55 @@ def get_shared_api_keys(fallback_key: str = "") -> List[str]:
     return keys
 
 
+def _post_gemini_following_continuations(
+    session_http: requests.Session,
+    url: str,
+    payload: Dict[str, Any],
+    timeout: Tuple[int, int],
+) -> Tuple[requests.Response, Optional[str]]:
+    """POST to Gemini and follow continuationToken loops (Gemini 4 output cap)."""
+    req_payload = dict(payload)
+    earlier_parts: List[Dict[str, Any]] = []
+    while True:
+        resp = session_http.post(url, json=req_payload, timeout=timeout)
+        if resp.status_code == 400:
+            err_text_peek = ""
+            try:
+                err_text_peek = resp.json().get("error", {}).get("message", "")
+            except Exception:
+                pass
+            if (
+                "thinking level" in err_text_peek.lower()
+                and "thinkingConfig" in req_payload.get("generationConfig", {})
+            ):
+                gen_cfg = dict(req_payload["generationConfig"])
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": "low"}
+                req_payload["generationConfig"] = gen_cfg
+                resp = session_http.post(url, json=req_payload, timeout=timeout)
+        if resp.status_code != 200:
+            return resp, None
+        data = resp.json()
+        candidates = data.get("candidates", [])
+        if not candidates:
+            return resp, None
+        cand = candidates[0]
+        parts = cand.get("content", {}).get("parts") or []
+        token = cand.get("continuationToken")
+        if cand.get("finishReason") == "CONTINUATION" and token:
+            earlier_parts.extend(parts)
+            req_payload["continuationToken"] = token
+            continue
+        all_parts = [*earlier_parts, *parts]
+        text = "".join(
+            p.get("text", "")
+            for p in all_parts
+            if "text" in p and not p.get("thought", False)
+        )
+        if not text and all_parts:
+            text = "".join(p.get("text", "") for p in all_parts)
+        return resp, (text if all_parts else None)
+
+
 def is_refusal_response(text: str) -> bool:
     if not text:
         return False
@@ -549,52 +598,38 @@ class GeminiChatSession:
                 yield self.get_status_html(), None
 
                 try:
-                    resp = session_http.post(url, json=payload, timeout=effective_timeout)
+                    resp, model_text = _post_gemini_following_continuations(
+                        session_http, url, payload, effective_timeout
+                    )
                     if self._cancel_requested:
                         if use_history and self.history and self.history[-1].get("role") == "user":
                             self.history.pop()
                         raise RuntimeError("Request cancelled by user.")
 
-                    if resp.status_code == 400:
-                        err_text_peek = ""
-                        try:
-                            err_text_peek = resp.json().get("error", {}).get("message", "")
-                        except Exception:
-                            pass
-                        if "thinking level" in err_text_peek.lower() and "thinkingConfig" in payload.get("generationConfig", {}):
-                            payload["generationConfig"]["thinkingConfig"] = {"thinkingLevel": "low"}
-                            resp = session_http.post(url, json=payload, timeout=effective_timeout)
+                    if resp.status_code == 200 and model_text:
+                        if is_refusal_response(model_text):
+                            if use_history and self.history and self.history[-1].get("role") == "user":
+                                self.history.pop()
+                            clean_snippet = model_text.strip().replace("\n", " ")[:160]
+                            raise RuntimeError(
+                                f"Gemini refused translation due to safety filter: \"{clean_snippet}...\""
+                            )
 
-                    if resp.status_code == 200:
-                        data = resp.json()
-                        candidates = data.get("candidates", [])
-                        if candidates:
-                            parts = candidates[0].get("content", {}).get("parts", [])
-                            if parts:
-                                model_text = "".join(p.get("text", "") for p in parts)
-                                if is_refusal_response(model_text):
-                                    if use_history and self.history and self.history[-1].get("role") == "user":
-                                        self.history.pop()
-                                    clean_snippet = model_text.strip().replace("\n", " ")[:160]
-                                    raise RuntimeError(
-                                        f"Gemini refused translation due to safety filter: \"{clean_snippet}...\""
-                                    )
+                        if should_expect_trans and not is_valid_translation_output(model_text, is_batch=True):
+                            if use_history and self.history and self.history[-1].get("role") == "user":
+                                self.history.pop()
+                            clean_snippet = model_text.strip().replace("\n", " ")[:160]
+                            raise RuntimeError(
+                                f"Gemini returned invalid translation output (missing '||' or too short): \"{clean_snippet}...\""
+                            )
 
-                                if should_expect_trans and not is_valid_translation_output(model_text, is_batch=True):
-                                    if use_history and self.history and self.history[-1].get("role") == "user":
-                                        self.history.pop()
-                                    clean_snippet = model_text.strip().replace("\n", " ")[:160]
-                                    raise RuntimeError(
-                                        f"Gemini returned invalid translation output (missing '||' or too short): \"{clean_snippet}...\""
-                                    )
-
-                                if use_history:
-                                    self.history.append({"role": "model", "parts": [{"text": model_text}]})
-                                with trans_module._API_KEY_LOCK:
-                                    trans_module._CURRENT_API_KEY_INDEX = (idx + 1) % num_keys
-                                self.notification_stack.push(f"✅ Completed successfully (Key #{key_pos}/{num_keys})", level="success")
-                                yield self.get_status_html(f"(Key #{key_pos}/{num_keys})"), model_text
-                                return
+                        if use_history:
+                            self.history.append({"role": "model", "parts": [{"text": model_text}]})
+                        with trans_module._API_KEY_LOCK:
+                            trans_module._CURRENT_API_KEY_INDEX = (idx + 1) % num_keys
+                        self.notification_stack.push(f"✅ Completed successfully (Key #{key_pos}/{num_keys})", level="success")
+                        yield self.get_status_html(f"(Key #{key_pos}/{num_keys})"), model_text
+                        return
 
                     err_detail = ""
                     try:
@@ -728,20 +763,11 @@ def send_stateless_llm_message(
             api_key = keys[idx]
             url = f"https://generativelanguage.googleapis.com/{api_version}/models/{model_name}:generateContent?key={api_key}"
             try:
-                resp = session_http.post(url, json=payload, timeout=effective_timeout)
-                if resp.status_code == 400 and "thinking level" in resp.text.lower() and "thinkingConfig" in payload.get("generationConfig", {}):
-                    payload["generationConfig"]["thinkingConfig"] = {"thinkingLevel": "low"}
-                    resp = session_http.post(url, json=payload, timeout=effective_timeout)
-
-                if resp.status_code == 200:
-                    data = resp.json()
-                    candidates = data.get("candidates", [])
-                    if candidates:
-                        parts = candidates[0].get("content", {}).get("parts", [])
-                        if parts:
-                            res_text = "".join(p.get("text", "") for p in parts)
-                            if not is_refusal_response(res_text):
-                                return res_text
+                resp, res_text = _post_gemini_following_continuations(
+                    session_http, url, payload, effective_timeout
+                )
+                if resp.status_code == 200 and res_text and not is_refusal_response(res_text):
+                    return res_text
             except Exception:
                 continue
     finally:

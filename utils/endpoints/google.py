@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
+from utils.endpoints._http import RETRY_STATUSES
 from utils.exceptions import TranslationError, ValidationError
 from utils.logging import log_message
 
@@ -76,111 +77,145 @@ def call_gemini_endpoint(
     if tools:
         payload["tools"] = tools
 
-    for attempt in range(max_retries + 1):
-        current_delay = min(
-            base_delay * (2**attempt), 16.0
-        )  # Exponential backoff, max 16s
-        try:
-            log_message(
-                f"Google API request (attempt {attempt + 1}/{max_retries + 1})",
-                verbose=debug,
-            )
-
-            response = requests.post(url, headers=headers, json=payload, timeout=timeout)
-            response.raise_for_status()
-
-            log_message("Processing Google response", verbose=debug)
+    earlier_parts: List[Dict[str, Any]] = []
+    while True:
+        last_http_error: Optional[TranslationError] = None
+        continued = False
+        for attempt in range(max_retries + 1):
+            current_delay = min(
+                base_delay * (2**attempt), 16.0
+            )  # Exponential backoff, max 16s
             try:
-                result = response.json()
-                prompt_feedback = result.get("promptFeedback")
-                if prompt_feedback and prompt_feedback.get("blockReason"):
-                    block_reason = prompt_feedback.get("blockReason")
-                    log_message(
-                        f"Google API: Prompt blocked. Block reason: {block_reason}",
-                        always_print=True,
-                    )
-                    raise TranslationError(f"Google API: Prompt blocked. Block reason: {block_reason}")
+                log_message(
+                    f"Google API request (attempt {attempt + 1}/{max_retries + 1})",
+                    verbose=debug,
+                )
 
-                if "candidates" in result and len(result["candidates"]) > 0:
-                    candidate = result["candidates"][0]
-                    content_parts = candidate.get("content", {}).get("parts", [{}])
-                    if content_parts:
-                        # Filter out thought parts for gemma-4
-                        for part in content_parts:
-                            if "text" in part and not part.get("thought", False):
-                                return part.get("text", "").strip()
+                response = requests.post(
+                    url, headers=headers, json=payload, timeout=timeout
+                )
+                response.raise_for_status()
 
-                        # Fallback if no non-thought text part exists
-                        if "text" in content_parts[0]:
-                            return content_parts[0].get("text", "").strip()
+                log_message("Processing Google response", verbose=debug)
+                try:
+                    result = response.json()
+                    prompt_feedback = result.get("promptFeedback")
+                    if prompt_feedback and prompt_feedback.get("blockReason"):
+                        block_reason = prompt_feedback.get("blockReason")
+                        log_message(
+                            f"Google API: Prompt blocked. Block reason: {block_reason}",
+                            always_print=True,
+                        )
+                        raise TranslationError(
+                            f"Google API: Prompt blocked. Block reason: {block_reason}"
+                        )
 
-                    finish_reason = candidate.get("finishReason") or "unknown"
+                    if "candidates" in result and len(result["candidates"]) > 0:
+                        candidate = result["candidates"][0]
+                        token = candidate.get("continuationToken")
+                        if candidate.get("finishReason") == "CONTINUATION" and token:
+                            earlier_parts.extend(
+                                candidate.get("content", {}).get("parts") or []
+                            )
+                            log_message(
+                                "Continuing capped Google response", verbose=debug
+                            )
+                            payload["continuationToken"] = token
+                            continued = True
+                            break
+
+                        content_parts = [
+                            *earlier_parts,
+                            *(candidate.get("content", {}).get("parts") or []),
+                        ]
+                        if content_parts:
+                            # Skip thought parts (gemma-4); concatenate continued parts
+                            text = "".join(
+                                part.get("text", "")
+                                for part in content_parts
+                                if "text" in part and not part.get("thought", False)
+                            ).strip()
+                            if text:
+                                return text
+
+                            if "text" in content_parts[0]:
+                                return content_parts[0].get("text", "").strip()
+
+                        finish_reason = candidate.get("finishReason") or "unknown"
+                        log_message(
+                            f"No text content in Google response. Finish reason: {finish_reason}",
+                            always_print=True,
+                        )
+                        log_message(
+                            f"Full response: {json.dumps(result, indent=2)}",
+                            verbose=debug,
+                        )
+                        raise TranslationError(
+                            f"Google API: No content. Finish reason: {finish_reason}"
+                        )
+
+                    else:
+                        block_reason = (
+                            prompt_feedback.get("blockReason")
+                            if prompt_feedback
+                            else "unknown"
+                        )
+                        log_message(
+                            f"No candidates in Google response. Block reason: {block_reason}",
+                            always_print=True,
+                        )
+                        log_message(
+                            f"Full response: {json.dumps(result, indent=2)}",
+                            verbose=debug,
+                        )
+                        raise TranslationError(
+                            f"Google API: No candidates. Block reason: {block_reason}"
+                        )
+
+                except (json.JSONDecodeError, KeyError, IndexError, TypeError) as e:
+                    raise TranslationError(
+                        f"Error processing successful Google API response: {str(e)}"
+                    ) from e
+
+            except requests.exceptions.HTTPError as e:
+                status_code = e.response.status_code
+                error_text = e.response.text[:500]  # Limit error text length
+
+                if status_code == 429:
+                    # Do NOT retry 429 with the same key — let the key rotation
+                    # logic in translation.py try a different key immediately.
+                    # Retrying here wastes RPD quota on the same exhausted key.
+                    raise TranslationError(
+                        f"Google API HTTP Error: Rate limited: {error_text}"
+                    ) from e
+                elif status_code in RETRY_STATUSES and attempt < max_retries:
                     log_message(
-                        f"No text content in Google response. Finish reason: {finish_reason}",
-                        always_print=True,
-                    )
-                    log_message(
-                        f"Full response: {json.dumps(result, indent=2)}",
+                        f"HTTP {status_code}, retrying in {current_delay:.1f}s",
                         verbose=debug,
                     )
-                    raise TranslationError(f"Google API: No content. Finish reason: {finish_reason}")
-
+                    time.sleep(current_delay)
+                    continue
                 else:
-                    block_reason = (
-                        prompt_feedback.get("blockReason")
-                        if prompt_feedback
-                        else "unknown"
+                    last_http_error = TranslationError(
+                        f"Google API HTTP Error: Status {status_code}: {error_text}"
                     )
+                    raise last_http_error from e
+
+            except requests.exceptions.RequestException as e:
+                if attempt < max_retries:
                     log_message(
-                        f"No candidates in Google response. Block reason: {block_reason}",
-                        always_print=True,
-                    )
-                    log_message(
-                        f"Full response: {json.dumps(result, indent=2)}",
+                        f"Connection error, retrying in {current_delay:.1f}s: {str(e)}",
                         verbose=debug,
                     )
-                    raise TranslationError(f"Google API: No candidates. Block reason: {block_reason}")
+                    time.sleep(current_delay)
+                    continue
+                else:
+                    raise TranslationError(
+                        f"Google API Connection Error after retries: {str(e)}"
+                    ) from e
 
-            except (json.JSONDecodeError, KeyError, IndexError, TypeError) as e:
-                raise TranslationError(
-                    f"Error processing successful Google API response: {str(e)}"
-                ) from e
-
-        except requests.exceptions.HTTPError as e:
-            status_code = e.response.status_code
-            error_text = e.response.text[:500]  # Limit error text length
-
-            if status_code == 429:
-                # Do NOT retry 429 with the same key — let the key rotation
-                # logic in translation.py try a different key immediately.
-                # Retrying here wastes RPD quota on the same exhausted key.
-                raise TranslationError(
-                    f"Google API HTTP Error: Rate limited: {error_text}"
-                ) from e
-            elif attempt < max_retries:
-                log_message(
-                    f"HTTP {status_code}, retrying in {current_delay:.1f}s",
-                    verbose=debug,
-                )
-                time.sleep(current_delay)
-                continue
-            else:
-                raise TranslationError(
-                    f"Google API HTTP Error: Status {status_code}: {error_text}"
-                ) from e
-
-        except requests.exceptions.RequestException as e:
-            if attempt < max_retries:
-                log_message(
-                    f"Connection error, retrying in {current_delay:.1f}s: {str(e)}",
-                    verbose=debug,
-                )
-                time.sleep(current_delay)
-                continue
-            else:
-                raise TranslationError(
-                    f"Google API Connection Error after retries: {str(e)}"
-                ) from e
+        if not continued:
+            break
 
     raise TranslationError(
         f"Failed to get response from Google API after {max_retries + 1} attempts."
