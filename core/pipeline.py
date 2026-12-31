@@ -38,14 +38,16 @@ from .image.detection import detect_panels, detect_speech_bubbles
 from .image.image_utils import (
     convert_image_to_target_mode,
     cv2_to_pil,
+    estimate_glyph_size,
     pil_to_cv2,
     resize_to_max_side,
     save_image_with_compression,
     upscale_image,
     upscale_image_to_dimension,
 )
+from .image.page_glyph_map import PageGlyphMap
 from .image.sorting import sort_bubbles_by_reading_order, sort_panels_by_reading_order
-from .image.tilt_detection import compute_effective_tilt_angle
+from .image.tilt_detection import compute_effective_tilt_angle, detect_crop_tilt_angle
 from .ml.model_manager import get_model_manager
 from .outside_text_processor import (
     finish_outside_text_work,
@@ -56,9 +58,41 @@ from .services.translation import (
     call_translation_api_batch,
     prepare_bubble_images_for_translation,
 )
+from .text.font_manager import find_font_variants, get_cap_height_ratio
 from .text.placeholders import generate_test_placeholders
 from .text.text_processing import supports_long_word_breaking
 from .text.text_renderer import render_text_skia
+
+
+def resolve_contrasting_text_color(
+    bubble_color_bgr: Optional[Union[Tuple[int, int, int], List[int]]],
+    text_color_bgr: Optional[Union[Tuple[int, int, int], List[int]]],
+) -> Optional[Tuple[int, int, int]]:
+    """Convert BGR text color to RGB and enforce contrast against dark or light bubbles."""
+    text_color_rgb: Optional[Tuple[int, int, int]] = (
+        (int(text_color_bgr[2]), int(text_color_bgr[1]), int(text_color_bgr[0]))
+        if text_color_bgr
+        else None
+    )
+    if bubble_color_bgr is None:
+        return text_color_rgb
+    bg_lum = (
+        0.299 * bubble_color_bgr[2]
+        + 0.587 * bubble_color_bgr[1]
+        + 0.114 * bubble_color_bgr[0]
+    )
+    if text_color_rgb is None:
+        return (255, 255, 255) if bg_lum < 165 else None
+    text_lum = (
+        0.299 * text_color_rgb[0]
+        + 0.587 * text_color_rgb[1]
+        + 0.114 * text_color_rgb[2]
+    )
+    if bg_lum < 165 and text_lum < 100:
+        return (255, 255, 255)
+    if bg_lum >= 165 and text_lum > 180:
+        return (0, 0, 0)
+    return text_color_rgb
 
 if TYPE_CHECKING:
     from ui.cancellation import CancellationManager
@@ -67,6 +101,87 @@ if TYPE_CHECKING:
 ENABLE_COMPONENT_ORDER_DEBUG = False
 PREVIOUS_CONTEXT_CACHE_MAX_SIZE = 32
 NATURAL_SORT_TOKEN_RE = re.compile(r"(\d+)")
+
+# Translated cap height relative to the measured original lettering. CJK glyphs fill the em
+# box and their translations run longer, so professional lettering sits near 0.75 of it.
+# Other scripts are measured at about cap height already, so they are matched as is.
+AUTO_FONT_CJK_GLYPH_RATIO = 0.75
+AUTO_FONT_CJK_LANGUAGE_PREFIXES = ("japanese", "korean", "chinese")
+# Typical translated cap height on a 1 MP page, assumed when a page has no measurable text
+AUTO_FONT_TYPICAL_CAP_HEIGHT = 13.0
+# Ink parts at which one bubble's measurement is fully trusted. Bubbles with fewer count for
+# less, and a page that cannot reach it in total (e.g. a lone "..." bubble) is unmeasurable.
+AUTO_FONT_TRUSTED_INK_PARTS = 10
+
+
+def _page_glyph_size(
+    page_image: np.ndarray, bubbles_info: list[dict[str, Any]], full_width: bool
+) -> float | None:
+    """Typical original lettering size across the page's speech bubbles, None if unmeasurable."""
+    gray = (
+        page_image
+        if page_image.ndim == 2
+        else cv2.cvtColor(page_image, cv2.COLOR_BGR2GRAY)
+    )
+    measured = []
+    for info in bubbles_info:
+        mask = info.get("mask")
+        if mask is None:
+            continue
+        size_and_parts = estimate_glyph_size(gray, info["bbox"], mask, full_width)
+        if size_and_parts:
+            size, parts = size_and_parts
+            measured.append((size, min(parts, AUTO_FONT_TRUSTED_INK_PARTS)))
+    total_weight = sum(weight for _, weight in measured)
+    if total_weight < AUTO_FONT_TRUSTED_INK_PARTS:
+        return None
+
+    # Weighted median, so ellipses and shouts in a few giant strokes are outvoted
+    measured.sort()
+    weight_so_far = 0
+    for i, (size, weight) in enumerate(measured):
+        weight_so_far += weight
+        if weight_so_far * 2 > total_weight:
+            return size
+        if weight_so_far * 2 == total_weight:
+            return (size + measured[i + 1][0]) / 2
+
+
+def _resolve_main_max_font(
+    config: MangaTranslatorConfig,
+    page_image: np.ndarray,
+    bubbles_info: list[dict[str, Any]],
+    min_font: int,
+    max_font: int,
+    processing_scale: float,
+    strip_glyph_size: list[float] | None,
+    verbose: bool,
+) -> int:
+    """Speech bubble max font size, lowered to the auto size when that is enabled."""
+    if not getattr(config.rendering, "auto_font_size", True):
+        return max_font
+
+    cjk_source = config.translation.input_language.lower().startswith(
+        AUTO_FONT_CJK_LANGUAGE_PREFIXES
+    )
+    if strip_glyph_size:
+        glyph_size = strip_glyph_size[0]
+    else:
+        glyph_size = _page_glyph_size(page_image, bubbles_info, cjk_source)
+        if glyph_size is not None and strip_glyph_size is not None:
+            strip_glyph_size.append(glyph_size)
+
+    if glyph_size is None:
+        cap_height = AUTO_FONT_TYPICAL_CAP_HEIGHT * processing_scale
+    else:
+        cap_height = glyph_size * (AUTO_FONT_CJK_GLYPH_RATIO if cjk_source else 1.0)
+    regular_font_path = find_font_variants(config.rendering.font_dir, verbose=verbose)[
+        "regular"
+    ]
+    auto_max = round(cap_height / get_cap_height_ratio(str(regular_font_path)))
+    auto_max = max(min_font, min(max_font, auto_max))
+    log_message(f"Auto font size: {auto_max}", verbose=verbose)
+    return auto_max
 
 
 def _should_overlap_llm_with_inpaint(config: MangaTranslatorConfig) -> bool:
@@ -77,6 +192,12 @@ def _should_overlap_llm_with_inpaint(config: MangaTranslatorConfig) -> bool:
     )
 
 
+def _inpaints_colored_bubbles(config: MangaTranslatorConfig) -> bool:
+    """Colored bubbles are inpainted with the OSB inpainting model, so only while OSB
+    text removal is enabled."""
+    return config.cleaning.inpaint_colored_bubbles and config.outside_text.enabled
+
+
 def _clean_speech_bubbles_for_page(
     pil_image_processed: Image.Image,
     bubble_data: List[Dict[str, Any]],
@@ -85,11 +206,12 @@ def _clean_speech_bubbles_for_page(
     processing_scale: float,
     verbose: bool,
     fallback_cv_image: np.ndarray,
+    glyph_map: PageGlyphMap | None = None,
 ) -> Tuple[np.ndarray, List[Dict[str, Any]]]:
     """Clean bubbles (including optional colored-bubble Flux). Returns (cv_image, info)."""
     try:
         use_otsu = config.cleaning.use_otsu_threshold
-        if config.cleaning.inpaint_colored_bubbles:
+        if _inpaints_colored_bubbles(config):
             log_message(
                 "Flux inpainting enabled for colored bubbles",
                 verbose=verbose,
@@ -108,7 +230,7 @@ def _clean_speech_bubbles_for_page(
             verbose=verbose,
             processing_scale=processing_scale,
             conjoined_confidence=config.detection.conjoined_confidence,
-            inpaint_colored_bubbles=config.cleaning.inpaint_colored_bubbles,
+            inpaint_colored_bubbles=_inpaints_colored_bubbles(config),
             flux_hf_token=config.outside_text.huggingface_token,
             flux_num_inference_steps=config.outside_text.flux_num_inference_steps,
             flux_residual_diff_threshold=config.outside_text.flux_residual_diff_threshold,
@@ -125,13 +247,39 @@ def _clean_speech_bubbles_for_page(
             flux_upscale_small_crops=config.outside_text.flux_upscale_small_crops,
             bubble_detector_model=config.detection.bubble_detector_model,
             request_coordinator=getattr(config, "request_coordinator", None),
-            auto_rotate_text=config.rendering.auto_rotate_text,
-            auto_rotate_confidence_threshold=getattr(
-                config.rendering, "auto_rotate_confidence_threshold", 0.5
-            ),
-            cloudflare_accounts=config.outside_text.cloudflare_accounts,
-            colab_server_url=config.outside_text.colab_server_url,
+            glyph_map=glyph_map,
         )
+
+        if getattr(config.rendering, "auto_rotate_text", True) and processed_bubbles_info:
+            prob_map = glyph_map.get() if glyph_map is not None else None
+            conf_thresh = getattr(config.rendering, "auto_rotate_confidence_threshold", 0.5)
+            for b_info in processed_bubbles_info:
+                bbox = b_info.get("bbox")
+                if bbox is not None and len(bbox) == 4:
+                    x1, y1, x2, y2 = [int(round(v)) for v in bbox]
+                    crop_cv = fallback_cv_image[y1:y2, x1:x2]
+                    if crop_cv.size > 0 and crop_cv.shape[0] >= 16 and crop_cv.shape[1] >= 16:
+                        crop_ink = (prob_map[y1:y2, x1:x2] > 0.35) if prob_map is not None else None
+                        try:
+                            angle, conf, _, _ = detect_crop_tilt_angle(
+                                crop_cv,
+                                is_dark_text=True,
+                                ink_mask=crop_ink,
+                            )
+                            if conf >= conf_thresh and abs(angle) >= 3.0:
+                                b_info["rotation_deg"] = float(angle)
+                                log_message(
+                                    f"Bubble {bbox}: Auto tilt angle {angle:+.1f}° (conf: {conf:.2f})",
+                                    verbose=verbose,
+                                )
+                            else:
+                                b_info["rotation_deg"] = 0.0
+                        except Exception as e:
+                            log_message(f"Tilt detection failed for bubble {bbox}: {e}", verbose=verbose)
+                            b_info["rotation_deg"] = 0.0
+                else:
+                    b_info["rotation_deg"] = 0.0
+
         return cleaned_image_cv, processed_bubbles_info
     except CleaningError as e:
         log_message(f"Cleaning failed: {e}", always_print=True)
@@ -655,6 +803,7 @@ def translate_and_render(
     previous_context_texts: Optional[List[List[str]]] = None,
     previous_context_texts_provider: Optional[Callable[[], List[List[str]]]] = None,
     ocr_texts_out: Optional[List[str]] = None,
+    strip_glyph_size: Optional[List[float]] = None,
 ):
     """
     Main function to translate manga speech bubbles and render translations using a config object.
@@ -1008,6 +1157,7 @@ def translate_and_render(
         raise CancellationError("Process cancelled by user.")
 
     final_image_to_save = pil_image_processed
+    glyph_map = PageGlyphMap.for_page(pil_image_processed, config, verbose=verbose)
 
     _manual_txt_done = False
     _manual_txt_map = {}
@@ -1056,7 +1206,9 @@ def translate_and_render(
                             continue
                         res = parse_line_index_and_content(_line)
                         _tag, _idx, _clean = res
-                        _do_like_osb = getattr(res, "do_like_osb", False)
+                        _do_like_osb = getattr(res, "do_like_osb", False) and getattr(
+                            config.translation, "enable_do_like_osb", False
+                        )
                         if _idx is not None:
                             _current_idx = _idx
                             if _do_like_osb:
@@ -1131,7 +1283,7 @@ def translate_and_render(
                         return True
             return False
 
-        if _do_like_osb_bboxes:
+        if _do_like_osb_bboxes and getattr(config.translation, "enable_do_like_osb", False):
             for b in bubble_data:
                 _b_bbox = tuple(int(round(v)) for v in b.get("bbox", []))
                 if len(_b_bbox) == 4 and _match_bbox(_b_bbox, _do_like_osb_bboxes):
@@ -1160,6 +1312,7 @@ def translate_and_render(
                         processing_scale,
                         verbose,
                         original_cv_image,
+                        glyph_map=glyph_map,
                     )
                 )
                 pil_cleaned_image = cv2_to_pil(cleaned_image_cv)
@@ -1306,6 +1459,7 @@ def translate_and_render(
                                 processing_scale,
                                 verbose,
                                 fallback_cv,
+                                glyph_map=glyph_map,
                             )
                         )
                     else:
@@ -1489,6 +1643,7 @@ def translate_and_render(
                             processing_scale,
                             verbose,
                             fallback_cv,
+                            glyph_map=glyph_map,
                         )
                     else:
                         cleaned_cv = fallback_cv
@@ -1624,12 +1779,12 @@ def translate_and_render(
                             _is_osb = _bubble.get("is_outside_text", False)
                             _tag = "[OSB]" if _is_osb else "[Bubble]"
                             _trans_i = _api_translations[_i]
-                            _has_dosb = bool(re.search(r"\[\s*do_like_osb\s*\]", _trans_i, re.IGNORECASE))
+                            _clean_trans_i = re.sub(r"\[\s*do_like_osb\s*\]\s*", "", _trans_i, flags=re.IGNORECASE).strip()
+                            _has_dosb = bool(re.search(r"\[\s*do_like_osb\s*\]", _trans_i, re.IGNORECASE)) and getattr(config.translation, "enable_do_like_osb", False)
                             if _has_dosb:
-                                _clean_trans_i = re.sub(r"\[\s*do_like_osb\s*\]\s*", "", _trans_i, flags=re.IGNORECASE).strip()
                                 _line_str = f"[Do_like_OSB]{_tag} {_i + 1}: {_clean_ocr} || {_clean_trans_i}"
                             else:
-                                _line_str = f"{_tag} {_i + 1}: {_clean_ocr} || {_trans_i}"
+                                _line_str = f"{_tag} {_i + 1}: {_clean_ocr} || {_clean_trans_i}"
                             _txt_lines.append(_line_str)
                             _meta_entries.append({
                                 "index": _i + 1,
@@ -1679,6 +1834,16 @@ def translate_and_render(
                         final_image_to_save = pil_cleaned_image
                 elif not getattr(config.translation, "manual_json_translation", False) or not _manual_txt_done:
                     if getattr(config, "test_mode", False):
+                        main_max_font = _resolve_main_max_font(
+                            config,
+                            original_cv_image,
+                            processed_bubbles_info,
+                            main_min_font,
+                            main_max_font,
+                            processing_scale,
+                            strip_glyph_size,
+                            verbose,
+                        )
                         translated_texts = generate_test_placeholders(
                             sorted_bubble_data=sorted_bubble_data,
                             processed_bubbles_info=processed_bubbles_info,
@@ -1875,6 +2040,16 @@ def translate_and_render(
                         )
 
                 # Render Translations
+                main_max_font = _resolve_main_max_font(
+                    config,
+                    original_cv_image,
+                    processed_bubbles_info,
+                    main_min_font,
+                    main_max_font,
+                    processing_scale,
+                    strip_glyph_size,
+                    verbose,
+                )
                 bubble_render_info_map = {
                     tuple(int(round(v)) for v in info["bbox"]): {
                         "color": info["color"],
@@ -2106,11 +2281,17 @@ def translate_and_render(
                             base_mask = None
                             is_sam_mask = False
                             text_color_rgb = None
+                            is_dosb_active = getattr(config.translation, "enable_do_like_osb", False)
                             is_inpainted_or_dosb = bool(
-                                bubble.get("do_like_osb")
-                                or _match_bbox(tuple(int(round(v)) for v in bbox), _do_like_osb_bboxes)
-                                or (render_info and render_info.get("inpainted"))
-                                or (render_info and render_info.get("do_like_osb"))
+                                (render_info and render_info.get("inpainted"))
+                                or (
+                                    is_dosb_active
+                                    and (
+                                        bubble.get("do_like_osb")
+                                        or _match_bbox(tuple(int(round(v)) for v in bbox), _do_like_osb_bboxes)
+                                        or (render_info and render_info.get("do_like_osb"))
+                                    )
+                                )
                             )
                             if render_info:
                                 bubble_color_bgr = render_info["color"]
@@ -2124,21 +2305,10 @@ def translate_and_render(
                                     cleaned_mask = render_info.get("mask")
                                 base_mask = render_info.get("base_mask")
                                 is_sam_mask = render_info.get("is_sam", False)
-                                text_color_bgr_val = render_info.get("text_color_bgr")
-                                if text_color_bgr_val:
-                                    text_color_rgb = (
-                                        text_color_bgr_val[2],
-                                        text_color_bgr_val[1],
-                                        text_color_bgr_val[0],
-                                    )
-                                if is_inpainted_or_dosb:
-                                    bg_lum = (
-                                        0.299 * bubble_color_bgr[2]
-                                        + 0.587 * bubble_color_bgr[1]
-                                        + 0.114 * bubble_color_bgr[0]
-                                    )
-                                    if bg_lum < 140:
-                                        text_color_rgb = (255, 255, 255)
+                                text_color_rgb = resolve_contrasting_text_color(
+                                    bubble_color_bgr,
+                                    render_info.get("text_color_bgr"),
+                                )
                             # Regular bubbles: default to horizontal, support auto-rotation if enabled
                             vertical_stack = False
                             rotation_deg = 0.0
@@ -2196,6 +2366,7 @@ def translate_and_render(
                             hyphenate_before_scaling=should_hyphenate,
                             hyphen_penalty=config.rendering.hyphen_penalty,
                             hyphenation_min_word_length=config.rendering.hyphenation_min_word_length,
+                            hyphenation_language=config.translation.output_language,
                             badness_exponent=config.rendering.badness_exponent,
                             padding_pixels=(
                                 osb_padding_pixels
@@ -2204,6 +2375,11 @@ def translate_and_render(
                             ),
                             outline_width=(
                                 osb_outline_width if is_outside_text else 0.0
+                            ),
+                            outline_ratio=(
+                                config.outside_text.osb_outline_ratio
+                                if is_outside_text
+                                else config.rendering.outline_ratio
                             ),
                             supersampling_factor=config.rendering.supersampling_factor,
                             detach_trailing_punctuation=(
@@ -2560,6 +2736,7 @@ def translate_and_render(
                                         badness_exponent=render_config.badness_exponent,
                                         padding_pixels=render_config.padding_pixels,
                                         outline_width=render_config.outline_width,
+                                        outline_ratio=render_config.outline_ratio,
                                         supersampling_factor=render_config.supersampling_factor,
                                         detach_trailing_punctuation=render_config.detach_trailing_punctuation,
                                         auto_vertical_text=False,

@@ -254,15 +254,24 @@ JAPANESE_KANA_SFX_REGEX = re.compile(
 )
 
 
-def is_ignorable_original_line(orig_text: str, tag: Optional[str] = None) -> bool:
+def is_ignorable_original_line(
+    orig_text: str,
+    tag: Optional[str] = None,
+    skip_bubble_sfx: bool = False,
+) -> bool:
     """
     Returns True if the original line is:
     1. Empty, pure symbols, or OCR failed.
-    2. Pure Japanese Kana SFX/moans/interjections (e.g. ビクッ, ん, あっ♥, はぁ, ふぅ) ONLY when outside bubbles ([OSB]).
-       - If tag is 'Bubble': Japanese Kana SFX must be translated to expressive Vietnamese -> NOT ignorable.
+    2. Pure Japanese Kana SFX/moans/interjections (e.g. ビクッ, ん, あっ♥, はぁ, ふぅ) ONLY when outside bubbles ([OSB])
+       (or in bubbles if skip_bubble_sfx=True).
+       - If tag is 'Bubble' and skip_bubble_sfx is False: Japanese Kana SFX must be translated -> NOT ignorable.
+       - If tag is 'Bubble' and skip_bubble_sfx is True: Ignorable.
        - If tag is 'OSB' or None: Keep blank per rules -> ignorable.
     """
     cleaned = (orig_text or "").strip()
+    if "||" in cleaned:
+        cleaned = cleaned.split("||")[0].strip()
+
     if tag is None:
         m_tag = re.match(r"^\[(Bubble|OSB)\]", cleaned, re.IGNORECASE)
         if m_tag:
@@ -285,8 +294,8 @@ def is_ignorable_original_line(orig_text: str, tag: Optional[str] = None) -> boo
 
     # If the original line is pure Japanese Kana + symbols (no Kanji, no Korean, no Latin)
     if JAPANESE_KANA_SFX_REGEX.match(cleaned):
-        # [Bubble] SFX must be translated; [OSB] SFX is ignorable
-        if tag and tag.lower() == "bubble":
+        # [Bubble] SFX must be translated unless skip_bubble_sfx is True; [OSB] SFX is ignorable
+        if tag and tag.lower() == "bubble" and not skip_bubble_sfx:
             return False
         return True
 
@@ -295,6 +304,7 @@ def is_ignorable_original_line(orig_text: str, tag: Optional[str] = None) -> boo
 
 def validate_batch_translations_stats(
     batch_manual_txt: str,
+    skip_bubble_sfx: bool = False,
 ) -> Tuple[int, int, Dict[str, List[int]], Dict[str, List[int]]]:
     """
     Checks translation completeness and Asian language bleed across all files.
@@ -338,12 +348,12 @@ def validate_batch_translations_stats(
                     translated_lines += 1
                 else:
                     # If trans_part is empty, check if original was pure symbols / ocr failed
-                    if is_ignorable_original_line(orig_part, tag=tag):
+                    if is_ignorable_original_line(orig_part, tag=tag, skip_bubble_sfx=skip_bubble_sfx):
                         translated_lines += 1  # Intentionally blank per rules
                     else:
                         missing_by_file.setdefault(current_file, []).append(idx)
             else:
-                if is_ignorable_original_line(content, tag=tag):
+                if is_ignorable_original_line(content, tag=tag, skip_bubble_sfx=skip_bubble_sfx):
                     translated_lines += 1
                 else:
                     missing_by_file.setdefault(current_file, []).append(idx)
@@ -351,7 +361,10 @@ def validate_batch_translations_stats(
     return total_lines, translated_lines, missing_by_file, asian_bleed_by_file
 
 
-def find_problematic_lines(batch_manual_txt: str) -> List[Dict[str, Any]]:
+def find_problematic_lines(
+    batch_manual_txt: str,
+    skip_bubble_sfx: bool = False,
+) -> List[Dict[str, Any]]:
     """
     Finds lines that truly need fixing:
     1. Lines with genuine text that are missing translation.
@@ -393,7 +406,7 @@ def find_problematic_lines(batch_manual_txt: str) -> List[Dict[str, Any]]:
                             "reason": "asian_bleed",
                         })
                 else:
-                    if not is_ignorable_original_line(orig_part, tag=tag):
+                    if not is_ignorable_original_line(orig_part, tag=tag, skip_bubble_sfx=skip_bubble_sfx):
                         problematic.append({
                             "file": current_file,
                             "idx": idx,
@@ -403,7 +416,7 @@ def find_problematic_lines(batch_manual_txt: str) -> List[Dict[str, Any]]:
                             "reason": "missing",
                         })
             else:
-                if not is_ignorable_original_line(content, tag=tag):
+                if not is_ignorable_original_line(content, tag=tag, skip_bubble_sfx=skip_bubble_sfx):
                     problematic.append({
                         "file": current_file,
                         "idx": idx,

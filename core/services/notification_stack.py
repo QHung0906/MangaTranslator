@@ -27,9 +27,14 @@ class NotificationStack:
             self._items[-1]["level"] = level
             return
 
-        # 2. Nếu là thông báo chuyển model, loại bỏ thông báo chuyển model cũ trước đó
-        if "Đã chuyển sang model" in message or "đã chuyển sang model" in message.lower():
-            self._items = [i for i in self._items if "chuyển sang model" not in i["text"].lower()]
+        # 2. If model switched, remove previous model switch notification
+        if "switched to model" in message.lower() or "chuyển sang model" in message.lower():
+            self._items = [
+                i
+                for i in self._items
+                if "switched to model" not in i["text"].lower()
+                and "chuyển sang model" not in i["text"].lower()
+            ]
 
         item = {
             "id": int(now * 1000),

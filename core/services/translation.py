@@ -228,6 +228,8 @@ def _build_system_prompt_translation(
     full_page_context: bool = False,
     previous_context_image_count: int = 0,
     previous_context_text_count: int = 0,
+    ocr_correction: bool = False,
+    enable_do_like_osb: bool = False,
 ) -> str:
     direction = (
         "right-to-left"
@@ -273,6 +275,10 @@ def _build_system_prompt_translation(
   - **Character Voice:** Preserve each character's established voice, register, and pronoun choices.
   - **Referents:** Disambiguate callbacks, ongoing beats, or unclear references using prior dialogue."""  # noqa
 
+    do_like_osb_rule = ""
+    if enable_do_like_osb:
+        do_like_osb_rule = "\n  - **Stylized & Moan Speech Bubbles ([Do_like_OSB]):** If an input contains audible onomatopoeia, heavy moans/groans, hand-drawn stylized characters, or hearts (e.g. Ahh, Mmm, Churu, ♡...), prefix the translation output with `[Do_like_OSB]`. Example: `[Do_like_OSB] <translated text>`."
+
     core_rules = f"""
 ## CORE RULES
 - **Reading Context:** The {input_type} are presented in a {direction} reading order. Do not reorder them.
@@ -286,10 +292,16 @@ def _build_system_prompt_translation(
   - **Spoken Dialogue/Internal Monologue:** Translate naturally, matching the character's personality.
   - **Narration:** Translate neutrally without special styling.
   - **Audible SFX:** Translate physical sounds (Giongo) as standard onomatopoeia.
-  - **Mimetic FX:** Translate atmospheric text (Gitaigo) or silent actions as descriptive verbs or adjectives. Do not add a period at the end.
-  - **Stylized & Moan Speech Bubbles ([Do_like_OSB]):** If an input contains audible onomatopoeia, heavy moans/groans, hand-drawn stylized characters, or hearts (e.g. Ahh, Mmm, Churu, ♡...), prefix the translation output with `[Do_like_OSB]`. Example: `[Do_like_OSB] <translated text>`.
+  - **Mimetic FX:** Translate atmospheric text (Gitaigo) or silent actions as descriptive verbs or adjectives. Do not add a period at the end.{do_like_osb_rule}
 {edge_cases}{previous_context_rule}
 """  # noqa
+
+    ocr_correction_section = ""
+    if mode == "two-step" and ocr_correction:
+        page_clause = " and the full-page image" if full_page_context else ""
+        ocr_correction_section = f"""
+## OCR ERROR CORRECTION
+The transcriptions come from automatic OCR and may contain misread or dropped characters that leave a line nonsensical. When a line does not make sense as written, infer the intended text from the surrounding dialogue{page_clause} and translate that. Translate clean, sensible lines exactly as transcribed."""
 
     shared_components = f"""
 ## ROLE
@@ -304,7 +316,7 @@ You must use the following markdown-style markers to convey emphasis:
 - `**bold**`: Used for sound effects, shouting, timestamps, or individual emphatic words.
 - `***bold-italic***`: Used for extremely loud sounds or dialogue that also meets the criteria for italics (e.g., shouting over a radio).
 
-{core_rules}
+{core_rules}{ocr_correction_section}
 """  # noqa
 
     if mode == "one-step":
@@ -2199,6 +2211,8 @@ The target language is {output_language}. Use the appropriate translation approa
             ),
             previous_context_image_count=previous_context_image_count,
             previous_context_text_count=previous_context_text_count,
+            ocr_correction=getattr(config, "ocr_correction", True),
+            enable_do_like_osb=getattr(config, "enable_do_like_osb", False),
         )
     try:
         translation_response_text = _call_llm_endpoint(
@@ -2483,6 +2497,7 @@ For each image, you must perform two steps:
                 ),
                 previous_context_image_count=previous_context_image_count,
                 previous_context_text_count=previous_context_text_count,
+                enable_do_like_osb=getattr(config, "enable_do_like_osb", False),
             )
 
             one_step_failed = False
