@@ -102,6 +102,11 @@ def generate_test_placeholders(
             if is_outside_text
             else padding_pixels_bubble,
             outline_width=(osb_outline_width if is_outside_text else 0.0),
+            outline_ratio=(
+                config.outside_text.osb_outline_ratio
+                if is_outside_text
+                else config.rendering.outline_ratio
+            ),
             supersampling_factor=1,  # No supersampling for probe
             auto_vertical_text=(
                 config.outside_text.osb_auto_vertical_text

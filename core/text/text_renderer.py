@@ -12,6 +12,7 @@ from core.text.drawing_engine import (
     draw_layout,
     load_font_resources,
     pil_to_skia_surface,
+    resolve_outline_width,
     skia_surface_to_pil,
 )
 from core.text.font_manager import (
@@ -236,12 +237,26 @@ def render_text_skia(
         try:
             if rotation_deg and abs(rotation_deg) > 0.01:
                 mask_for_layout = unrotate_mask(cleaned_mask, rotation_deg)
-            safe_area_result = calculate_centroid_expansion_box(
-                mask_for_layout,
+            # Crop mask to bbox so morphology kernels and distance transform operate at bubble scale
+            m_h, m_w = mask_for_layout.shape[:2]
+            cx1 = max(0, min(m_w - 1, x1))
+            cy1 = max(0, min(m_h - 1, y1))
+            cx2 = max(cx1 + 1, min(m_w, x2))
+            cy2 = max(cy1 + 1, min(m_h, y2))
+            crop_mask = mask_for_layout[cy1:cy2, cx1:cx2]
+
+            crop_safe_result = calculate_centroid_expansion_box(
+                crop_mask,
                 padding_pixels=config.padding_pixels,
                 verbose=verbose,
                 heal_holes=True,
             )
+            if crop_safe_result is not None:
+                (c_bx, c_by, c_bw, c_bh), (c_cx, c_cy) = crop_safe_result
+                safe_area_result = (
+                    (c_bx + cx1, c_by + cy1, c_bw, c_bh),
+                    (c_cx + cx1, c_cy + cy1),
+                )
         except ImageProcessingError:
             safe_area_result = None
             if raise_on_safe_error:
@@ -366,7 +381,7 @@ def render_text_skia(
             max_font,
             line_spacing,
             False if use_vertical_stack else config.hyphenate_before_scaling,
-            config.hyphen_penalty,
+            getattr(config, "hyphen_penalty", 0.0),
             config.hyphenation_min_word_length,
             config.badness_exponent,
             verbose,
@@ -375,6 +390,7 @@ def render_text_skia(
             layout_box_top_left,
             config.detach_trailing_punctuation,
             use_vertical_stack,
+            getattr(config, "hyphenation_language", ""),
         )
 
     try:
@@ -455,14 +471,16 @@ def render_text_skia(
         text_color = skia.Color(text_color_rgb[0], text_color_rgb[1], text_color_rgb[2])
     elif bubble_color_bgr is not None:
         try:
-            # bubble_color_bgr may be a grayscale proxy; treat as BGR
+            # Luminance-weighted background brightness
             bg_brightness = (
-                bubble_color_bgr[0] + bubble_color_bgr[1] + bubble_color_bgr[2]
-            ) / 3.0
-            # If background is dark, use white text; if light, use black
+                0.114 * bubble_color_bgr[0]
+                + 0.587 * bubble_color_bgr[1]
+                + 0.299 * bubble_color_bgr[2]
+            )
+            # If background is dark or medium gray (lum < 165), use white text; if light, use black
             text_color = (
                 skia.ColorWHITE
-                if bg_brightness < GRAYSCALE_MIDPOINT
+                if bg_brightness < 165
                 else skia.ColorBLACK
             )
         except Exception:
@@ -475,6 +493,18 @@ def render_text_skia(
             text_background_color[1],
             text_background_color[2],
         )
+
+    # Sub-linear outline width calculation
+    outline_ratio = getattr(config, "outline_ratio", 0.0)
+    # Auto contrast outline for white text on dark/gray backgrounds when not explicitly set
+    if outline_ratio <= 0 and getattr(config, "outline_width", 0.0) <= 0:
+        if text_color == skia.ColorWHITE:
+            outline_ratio = 0.12
+
+    if outline_ratio > 0:
+        outline_px = resolve_outline_width(layout_data["font_size"], outline_ratio)
+    else:
+        outline_px = getattr(config, "outline_width", 0.0)
 
     # Apply supersampling if enabled
     if config.supersampling_factor > 1:
@@ -593,7 +623,7 @@ def render_text_skia(
             text_color,
             config.use_subpixel_rendering,
             config.font_hinting,
-            config.outline_width * factor,  # Scale outline width too
+            outline_px * factor,  # Scale outline width too
             verbose,
             pre_translate_x=(
                 float(scaled_target_center_x)
@@ -659,7 +689,7 @@ def render_text_skia(
             text_color,
             config.use_subpixel_rendering,
             config.font_hinting,
-            config.outline_width,
+            outline_px,
             verbose,
             pre_translate_x=(
                 float(target_center_x)

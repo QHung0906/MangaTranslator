@@ -9,6 +9,7 @@ import uharfbuzz as hb
 from core.text.text_processing import (
     NO_SPACE_BEFORE_MARKER,
     STYLE_PATTERN,
+    WORD_CORE_PATTERN,
     find_optimal_breaks_dp,
     is_detached_trailing_punctuation,
     parse_styled_segments,
@@ -330,13 +331,14 @@ def check_fit(
     features_to_enable: Dict[str, bool],
     line_spacing_mult: float,
     hyphenate_before_scaling: bool,
-    hyphen_penalty: float,
-    hyphenation_min_word_length: int,
-    badness_exponent: float,
+    hyphen_penalty: float = 0.0,
+    hyphenation_min_word_length: int = 8,
+    badness_exponent: float = 3.0,
     word_width_cache: Optional[Dict[Tuple[str, int], float]] = None,
     verbose: bool = False,
     detach_trailing_punctuation: bool = True,
     vertical_stack: bool = False,
+    hyphenation_language: str = "",
 ) -> Optional[Dict]:
     """Check if text fits within the given dimensions at the specified font size.
 
@@ -445,13 +447,10 @@ def check_fit(
                     marker = styled_match.group(1)
                     core_text = styled_match.group(2)
 
-                match = re.match(r"^(\W*)([\w\-]+)(\W*)$", core_text)
-                if match:
-                    core_word_length = len(match.group(2))
-                else:
-                    core_word_length = len(core_text)
+                match = WORD_CORE_PATTERN.match(core_text)
+                core_word_length = len(match.group(2)) if match else len(core_text)
 
-                if core_word_length > hyphenation_min_word_length or ("-" in core_text and len(core_text) >= 3):
+                if core_word_length >= hyphenation_min_word_length:
                     word_width = calculate_styled_line_width(
                         token_text, font_size, loaded_hb_faces, features_to_enable
                     )
@@ -485,6 +484,7 @@ def check_fit(
                                 core_text,
                                 hyphenation_min_word_length,
                                 width_test_func,
+                                hyphenation_language,
                             )
 
                         if split_parts:
@@ -556,8 +556,8 @@ def check_fit(
             word_width_func,
             space_width,
             badness_exponent,
-            hyphen_penalty,
-            detach_trailing_punctuation,
+            hyphen_penalty=hyphen_penalty,
+            detach_trailing_punctuation=detach_trailing_punctuation,
         )
 
         if not wrapped_lines_text:
@@ -668,7 +668,7 @@ def find_optimal_layout(
     max_font_size: int = 16,
     line_spacing_mult: float = 1.0,
     hyphenate_before_scaling: bool = True,
-    hyphen_penalty: float = 1000.0,
+    hyphen_penalty: float = 0.0,
     hyphenation_min_word_length: int = 8,
     badness_exponent: float = 3.0,
     verbose: bool = False,
@@ -677,6 +677,7 @@ def find_optimal_layout(
     box_top_left: Optional[Tuple[int, int]] = None,
     detach_trailing_punctuation: bool = True,
     vertical_stack: bool = False,
+    hyphenation_language: str = "",
 ) -> Dict:
     """Find the optimal font size and layout for text within given dimensions.
 
@@ -759,6 +760,7 @@ def find_optimal_layout(
                 verbose,
                 detach_trailing_punctuation,
                 vertical_stack,
+                hyphenation_language,
             )
 
             if fit_data is None:
