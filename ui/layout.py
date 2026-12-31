@@ -2606,24 +2606,39 @@ def create_layout(
                                         and not _cf_is_klein
                                     ),
                                 )
-                                _is_klein_for_lum = _initial_method in (
-                                    "flux_klein_9b",
-                                    "flux_klein_4b",
-                                )
-                                _is_flux_for_klein_options = _initial_method not in (
+                                _is_no_flux_initial = _initial_method in (
                                     "opencv",
                                     "none",
+                                    "lama_manga",
+                                    "api",
+                                )
+                                _is_klein_family_initial = (
+                                    _initial_method in KLEIN_PIPELINE_METHODS
                                 )
                                 _upscale_small_crops_enabled = saved_settings.get(
                                     "outside_text_flux_upscale_small_crops", True
                                 )
                                 _group_flux_regions_enabled = (
                                     False
-                                    if _is_cf
+                                    if (_is_cf or _is_no_flux_initial)
                                     else saved_settings.get(
                                         "outside_text_flux_group_regions", True
                                     )
                                 )
+                                if _is_no_flux_initial:
+                                    _show_lum_initial = _initial_method in (
+                                        "lama_manga",
+                                        "api",
+                                    )
+                                    _lum_interactive_initial = _show_lum_initial
+                                elif _is_cf:
+                                    _show_lum_initial = _cf_is_klein
+                                    _lum_interactive_initial = _cf_is_klein and bool(
+                                        _upscale_small_crops_enabled
+                                    )
+                                else:
+                                    _show_lum_initial = _is_klein_family_initial
+                                    _lum_interactive_initial = _is_klein_family_initial
                                 outside_text_flux_luminance_correction = gr.Checkbox(
                                     value=saved_settings.get(
                                         "outside_text_flux_luminance_correction",
@@ -2633,8 +2648,8 @@ def create_layout(
                                     info=(
                                         "Try and match generated patch brightness to surrounding context and neutralize B&W chroma drift."
                                     ),
-                                    visible=_is_klein_for_lum,
-                                    interactive=_is_klein_for_lum,
+                                    visible=_show_lum_initial,
+                                    interactive=_lum_interactive_initial,
                                 )
                                 outside_text_flux_upscale_small_crops = gr.Checkbox(
                                     value=saved_settings.get(
@@ -2644,8 +2659,12 @@ def create_layout(
                                     info=(
                                         "Scale small Klein inpaint crops before Flux inference for better cleanup."
                                     ),
-                                    visible=_is_flux_for_klein_options,
-                                    interactive=_is_klein_for_lum,
+                                    visible=not _is_no_flux_initial,
+                                    interactive=(
+                                        _cf_is_klein
+                                        if _is_cf
+                                        else _is_klein_family_initial
+                                    ),
                                 )
                                 outside_text_flux_group_regions = gr.Checkbox(
                                     value=_group_flux_regions_enabled,
@@ -2653,10 +2672,9 @@ def create_layout(
                                     info=(
                                         "Run one Flux pass over a combined expanded mask for all non-solid OSB regions."
                                     ),
-                                    visible=_is_flux_for_klein_options,
+                                    visible=not _is_no_flux_initial,
                                     interactive=(
-                                        _initial_method not in ("opencv", "none")
-                                        and not _is_cf
+                                        not _is_no_flux_initial and not _is_cf
                                     ),
                                 )
                                 outside_text_flux_preserve_art = gr.Checkbox(
@@ -2667,8 +2685,9 @@ def create_layout(
                                     info=(
                                         "Use Hi-SAM glyph composite to only paste inpaint onto text strokes, preserving 100% of surrounding artwork."
                                     ),
-                                    visible=_is_flux_for_klein_options,
-                                    interactive=(_initial_method not in ("opencv", "none")),
+                                    visible=_initial_method not in ("opencv", "none"),
+                                    interactive=_initial_method
+                                    not in ("opencv", "none"),
                                 )
                                 outside_text_seed = gr.Number(
                                     value=saved_settings.get("outside_text_seed", 1),
@@ -4146,8 +4165,18 @@ def create_layout(
         def _update_luminance_interactivity(
             upscale_small_crops: bool, group_regions: bool, method: str, backend: str
         ):
-            """Luminance correction is available for Klein crops, LaMa, and API edit."""
-            if method not in ("flux_klein_9b", "flux_klein_4b", "api", "lama_manga"):
+            """Luminance correction is available for Klein-family models, LaMa, and API edit."""
+            if backend == "cloudflare":
+                is_cf_klein = method in ("flux_klein_9b", "flux_klein_4b")
+                if not is_cf_klein:
+                    return gr.update(interactive=False, visible=False, value=False)
+                lum_interactive = bool(upscale_small_crops)
+                return gr.update(
+                    visible=True,
+                    interactive=lum_interactive,
+                    value=lum_interactive,
+                )
+            if method not in (*KLEIN_PIPELINE_METHODS, "api", "lama_manga"):
                 return gr.update(interactive=False, visible=False, value=False)
 
             return gr.update(
