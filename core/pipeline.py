@@ -1635,8 +1635,6 @@ def translate_and_render(
                             config.detection.seg_model == "rfdetr"
                             and not config.outside_text.enabled
                         ):
-                            from core.ml.model_manager import get_model_manager
-
                             get_model_manager().unload_rfdetr_comic_layout(verbose=verbose)
                         if panels:
                             log_message(

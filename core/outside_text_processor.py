@@ -1061,7 +1061,6 @@ def prepare_outside_text_work(
         )
         if config.detection.seg_model == "rfdetr":
             from core.caching import get_cache
-            from core.ml.model_manager import get_model_manager
             from core.ml.rfdetr_layout import (
                 CLASS_NARRATION_BLOCK,
                 CLASS_SFX_TEXT,

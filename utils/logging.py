@@ -34,11 +34,18 @@ def init_file_logging(
         prev_log = target_dir / PREVIOUS_LOG_NAME
 
         if curr_log.exists():
-            if prev_log.exists():
-                prev_log.unlink()
-            curr_log.replace(prev_log)
+            try:
+                if prev_log.exists():
+                    prev_log.unlink()
+                curr_log.replace(prev_log)
+            except OSError:
+                # Another process (e.g. running WebUI) may hold the log file open on Windows.
+                pass
 
-        _log_file = open(curr_log, "a", encoding="utf-8")
+        try:
+            _log_file = open(curr_log, "a", encoding="utf-8")
+        except OSError:
+            _log_file = None
         _log_initialized = True
 
 
