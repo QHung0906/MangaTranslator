@@ -286,7 +286,7 @@ def main():
         "--seg-model",
         dest="seg_model",
         type=str,
-        choices=["sam3", "sam2", "yolo"],
+        choices=["sam3", "sam2", "yolo", "rfdetr"],
         default="yolo",
         help="Segmentation method",
     )
@@ -346,8 +346,19 @@ def main():
         "--no-inpaint-colored-bubbles",
         dest="inpaint_colored_bubbles",
         action="store_false",
-        help="Don't use inpainting model for colored bubbles; clean with flat fill",
+        help=(
+            "Don't use the OSB inpainting model for colored/grayscale bubbles; clean "
+            "them with the same flat fill as white/black bubbles. Colored bubbles are "
+            "only inpainted while OSB text detection is enabled"
+        ),
     )
+    parser.add_argument(
+        "--inpaint-colored-bubbles",
+        dest="inpaint_colored_bubbles",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.set_defaults(inpaint_colored_bubbles=True)
     parser.add_argument(
         "--no-text-segmentation",
         dest="text_segmentation",
@@ -728,10 +739,18 @@ def main():
 
     # --- Outside Speech Bubble (OSB) Text Settings ---
     parser.add_argument(
-        "--osb-enable",
-        action="store_true",
-        help="Enable outside speech bubble text detection and removal",
+        "--no-osb",
+        dest="osb_enable",
+        action="store_false",
+        help="Disable outside speech bubble text detection and removal",
     )
+    parser.add_argument(
+        "--osb-enable",
+        dest="osb_enable",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.set_defaults(osb_enable=True)
     parser.add_argument(
         "--osb-hf-token",
         type=str,

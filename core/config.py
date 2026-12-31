@@ -54,7 +54,7 @@ class DetectionConfig:
     confidence: float = 0.6
     conjoined_confidence: float = 0.35
     panel_confidence: float = 0.25
-    seg_model: str = "yolo"  # "sam3", "sam2", or "yolo"
+    seg_model: str = "yolo"  # "sam3", "sam2", "yolo", or "rfdetr"
     bubble_detector_model: str = "yolo_2"  # "yolo_1", "yolo_2", or "rtdetr"
     conjoined_detection: bool = True
     use_panel_sorting: bool = True
@@ -69,6 +69,8 @@ class CleaningConfig:
     use_otsu_threshold: bool = False
     auto_threshold: bool = True
     roi_shrink_px: int = 5
+    # Inpaint colored/grayscale bubbles with the OSB inpainting model; only applies
+    # while OSB text removal (outside_text.enabled) is on
     inpaint_colored_bubbles: bool = True
     text_segmentation: bool = True
 
@@ -184,7 +186,7 @@ class RenderingConfig:
 class OutsideTextConfig:
     """Configuration for outside speech bubble text detection and removal."""
 
-    enabled: bool = False
+    enabled: bool = True
     enable_page_number_filtering: bool = False
     page_filter_margin_threshold: float = 0.1
     page_filter_min_area_ratio: float = 0.05

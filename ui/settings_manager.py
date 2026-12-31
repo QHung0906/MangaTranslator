@@ -289,7 +289,7 @@ DEFAULT_SETTINGS = {
     "context_image_max_side_pixels": 1024,
     "osb_min_side_pixels": 128,
     # Outside text removal settings
-    "outside_text_enabled": False,
+    "outside_text_enabled": True,
     "outside_text_seed": 1,
     "outside_text_huggingface_token": "",
     "outside_text_inpainting_method": "flux_klein_4b",
