@@ -142,6 +142,108 @@ def _select_and_paint_osb_fill(
     return pil_image, fitting
 
 
+def _bbox_iou(box_a, box_b) -> float:
+    ax1, ay1, ax2, ay2 = (float(v) for v in box_a)
+    bx1, by1, bx2, by2 = (float(v) for v in box_b)
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    inter = (ix2 - ix1) * (iy2 - iy1)
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    union = area_a + area_b - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _align_manual_translations(
+    sorted_bubble_data: list[dict[str, Any]],
+    manual_txt_map: dict[int, str],
+    manual_txt_tags: dict[int, str],
+    meta_map: dict[int, dict[str, Any]],
+) -> tuple[list[str], set[tuple[int, int, int, int]], int]:
+    """Align Manual TXT entries to detected items by bbox and [Bubble]/[OSB] type.
+
+    Prevents index shifting when OSB detections differ between template extraction
+    and apply time. Returns (translated_texts, unmatched_bboxes, matched_count).
+    """
+    n_items = len(sorted_bubble_data)
+    translated_texts = [""] * n_items
+    used_indices: set[int] = set()
+    matched_slots: set[int] = set()
+
+    def _entry_kind(idx: int) -> str:
+        tag = (manual_txt_tags.get(idx) or "").lower()
+        if tag in ("osb", "bubble"):
+            return tag
+        meta = meta_map.get(idx) or {}
+        if "is_outside_text" in meta:
+            return "osb" if meta["is_outside_text"] else "bubble"
+        return ""
+
+    # Pass 1: match by bbox against metadata saved during template extraction
+    for slot, bubble in enumerate(sorted_bubble_data):
+        bbox = bubble.get("bbox")
+        if not bbox or len(bbox) != 4:
+            continue
+        item_kind = "osb" if bubble.get("is_outside_text", False) else "bubble"
+        best_idx = None
+        best_score = 0.0
+        for idx in sorted(manual_txt_map.keys()):
+            if idx in used_indices:
+                continue
+            meta_bbox = (meta_map.get(idx) or {}).get("bbox")
+            if not meta_bbox or len(meta_bbox) != 4:
+                continue
+            kind = _entry_kind(idx)
+            if kind and kind != item_kind:
+                continue
+            close_match = all(abs(float(a) - float(b)) <= 4.0 for a, b in zip(bbox, meta_bbox))
+            iou = _bbox_iou(bbox, meta_bbox)
+            if close_match or iou >= 0.70:
+                score = (2.0 if close_match else 0.0) + iou
+                if score > best_score:
+                    best_score = score
+                    best_idx = idx
+        if best_idx is not None:
+            translated_texts[slot] = manual_txt_map[best_idx]
+            used_indices.add(best_idx)
+            matched_slots.add(slot)
+
+    # Pass 2: match remaining items strictly within the same [Bubble]/[OSB] type
+    remaining_by_kind: dict[str, list[int]] = {"bubble": [], "osb": []}
+    for idx in sorted(manual_txt_map.keys()):
+        if idx in used_indices:
+            continue
+        kind = _entry_kind(idx)
+        if kind == "osb":
+            remaining_by_kind["osb"].append(idx)
+        elif kind == "bubble":
+            remaining_by_kind["bubble"].append(idx)
+        else:
+            remaining_by_kind["bubble"].append(idx)
+
+    for slot, bubble in enumerate(sorted_bubble_data):
+        if slot in matched_slots:
+            continue
+        item_kind = "osb" if bubble.get("is_outside_text", False) else "bubble"
+        queue = remaining_by_kind[item_kind]
+        if queue:
+            idx = queue.pop(0)
+            translated_texts[slot] = manual_txt_map[idx]
+            used_indices.add(idx)
+            matched_slots.add(slot)
+
+    unmatched_bboxes: set[tuple[int, int, int, int]] = set()
+    for slot, bubble in enumerate(sorted_bubble_data):
+        if slot not in matched_slots:
+            bbox = bubble.get("bbox")
+            if bbox and len(bbox) == 4:
+                unmatched_bboxes.add(tuple(int(round(v)) for v in bbox))
+
+    return translated_texts, unmatched_bboxes, len(matched_slots)
+
+
 def resolve_contrasting_text_color(
     bubble_color_bgr: Optional[Union[Tuple[int, int, int], List[int]]],
     text_color_bgr: Optional[Union[Tuple[int, int, int], List[int]]],
@@ -1246,6 +1348,7 @@ def translate_and_render(
 
     _manual_txt_done = False
     _manual_txt_map = {}
+    _manual_txt_tags = {}
     _skipped_bboxes = set()
 
     if not bubble_data and not outside_text_data:
@@ -1264,6 +1367,7 @@ def translate_and_render(
 
         _skipped_bboxes = set()
         _manual_txt_map = {}
+        _manual_txt_tags = {}
         _manual_txt_done = False
         _do_like_osb_bboxes = set()
         
@@ -1316,6 +1420,7 @@ def translate_and_render(
 
                             _clean_trans = re.sub(r"\[\s*do_like_osb\s*\]\s*", "", _trans, flags=re.IGNORECASE).strip()
                             _manual_txt_map[_idx] = _clean_trans
+                            _manual_txt_tags[_idx] = (_tag or "").lower()
 
                             _is_skip_text = (
                                 not _clean_trans
@@ -1820,10 +1925,26 @@ def translate_and_render(
                         except Exception as e:
                             log_message(f"[Manual TXT] Failed to load metadata for OCR texts: {e}")
 
-                        translated_texts = [
-                            _manual_txt_map.get(i + 1, "")
-                            for i in range(len(sorted_bubble_data))
-                        ]
+                        _meta_map_align = {
+                            int(_entry["index"]): _entry
+                            for _entry in _meta_data
+                            if "index" in _entry
+                        }
+                        translated_texts, _unmatched_bboxes, _matched_count = _align_manual_translations(
+                            sorted_bubble_data,
+                            _manual_txt_map,
+                            _manual_txt_tags,
+                            _meta_map_align,
+                        )
+                        if len(sorted_bubble_data) != len(_manual_txt_map) or _unmatched_bboxes:
+                            log_message(
+                                f"[Manual TXT] Cảnh báo: số vùng detect ({len(sorted_bubble_data)}) "
+                                f"khác số bản dịch ({len(_manual_txt_map)}). "
+                                f"Đã khớp {_matched_count} vùng theo bbox & loại [Bubble]/[OSB]; "
+                                f"bỏ qua clean/render cho {len(_unmatched_bboxes)} vùng không khớp.",
+                                always_print=True,
+                            )
+                        _skipped_bboxes.update(_unmatched_bboxes)
 
                         if not translated_texts or not any(t.strip() for t in translated_texts):
                             raise TranslationError(
@@ -1887,7 +2008,8 @@ def translate_and_render(
                             _meta_entries.append({
                                 "index": _i + 1,
                                 "bbox": _bbox,
-                                "original": _clean_ocr
+                                "original": _clean_ocr,
+                                "is_outside_text": bool(_is_osb),
                             })
 
                         # Save Meta
