@@ -321,8 +321,22 @@ def main():
     parser.add_argument(
         "--inpaint-colored-bubbles",
         action="store_true",
-        help="Use Flux model to inpaint colored/grayscale bubbles",
+        default=True,
+        help="Use Flux model to inpaint colored/grayscale bubbles (enabled by default)",
     )
+    parser.add_argument(
+        "--no-inpaint-colored-bubbles",
+        dest="inpaint_colored_bubbles",
+        action="store_false",
+        help="Don't use inpainting model for colored bubbles; clean with flat fill",
+    )
+    parser.add_argument(
+        "--no-text-segmentation",
+        dest="text_segmentation",
+        action="store_false",
+        help="Don't use SAM-TS-L to generate glyph-level masks of the text",
+    )
+    parser.set_defaults(text_segmentation=True)
     # Translation args
     parser.add_argument(
         "--temperature",
@@ -403,11 +417,23 @@ def main():
             "and must be used in 'two-step' translation mode."
         ),
     )
+    parser.add_argument(
+        "--enable-do-like-osb",
+        action="store_true",
+        default=False,
+        help="Enable [Do_like_OSB] stylized speech bubble tagging and bbox fallback",
+    )
+    parser.add_argument(
+        "--no-do-like-osb",
+        dest="enable_do_like_osb",
+        action="store_false",
+        help="Disable [Do_like_OSB] stylized speech bubble tagging and bbox fallback (default)",
+    )
     # Rendering args
     parser.add_argument(
         "--max-font-size",
         type=int,
-        default=16,
+        default=32,
         help="Max font size for rendering text (px)",
     )
     parser.add_argument(
@@ -415,6 +441,21 @@ def main():
         type=int,
         default=8,
         help="Min font size for rendering text (px)",
+    )
+    parser.add_argument(
+        "--auto-font-size",
+        action="store_true",
+        default=True,
+        help="Match each page's speech bubble font size to its original lettering",
+    )
+    parser.add_argument(
+        "--no-auto-font-size",
+        dest="auto_font_size",
+        action="store_false",
+        help=(
+            "Disable matching each page's speech bubble font size to its original lettering "
+            "and use the largest size that fits within the min/max font size range instead"
+        ),
     )
     parser.add_argument(
         "--line-spacing-mult",
@@ -770,6 +811,20 @@ def main():
         help="Residual diff threshold for Flux.1 Kontext via Nunchaku (0.0-1.0)",
     )
     parser.add_argument(
+        "--no-flux-preserve-art",
+        dest="flux_preserve_art",
+        action="store_false",
+        help="Disable Hi-SAM glyph composite art preservation during Flux OSB inpainting",
+    )
+    parser.set_defaults(flux_preserve_art=True)
+    parser.add_argument(
+        "--osb-recover-missed-text",
+        dest="osb_recover_missed_text",
+        action="store_true",
+        help="Enable automatic discovery of missed OSB text via Hi-SAM glyph groups",
+    )
+    parser.set_defaults(osb_recover_missed_text=False)
+    parser.add_argument(
         "--osb-seed",
         type=int,
         default=1,
@@ -1041,17 +1096,17 @@ def main():
         )
         api_key_arg_name = "--google-api-key"
         api_key_env_var = "GOOGLE_API_KEY or GEMINI_API_KEY"
-        default_model = "gemini-3.7-flash"
+        default_model = "gemini-4-neon"
     elif provider == "OpenAI":
         api_key = args.openai_api_key or os.environ.get("OPENAI_API_KEY")
         api_key_arg_name = "--openai-api-key"
         api_key_env_var = "OPENAI_API_KEY"
-        default_model = "gpt-5.4-nano-2026-03-17"
+        default_model = "gpt-6.3-astra"
     elif provider == "Anthropic":
         api_key = args.anthropic_api_key or os.environ.get("ANTHROPIC_API_KEY")
         api_key_arg_name = "--anthropic-api-key"
         api_key_env_var = "ANTHROPIC_API_KEY"
-        default_model = "claude-sonnet-5"
+        default_model = "claude-opus-5-6"
     elif provider == "SpaceXAI":
         api_key = (
             args.spacexai_api_key
@@ -1060,7 +1115,7 @@ def main():
         )
         api_key_arg_name = "--spacexai-api-key"
         api_key_env_var = "SPACEXAI_API_KEY or XAI_API_KEY"
-        default_model = "grok-4.6"
+        default_model = "grok-4.7"
     elif provider == "Meta Model":
         api_key = (
             getattr(args, "meta_api_key", None)
@@ -1069,27 +1124,27 @@ def main():
         )
         api_key_arg_name = "--meta-api-key"
         api_key_env_var = "META_MODEL_API_KEY or META_API_KEY"
-        default_model = "muse-spark-1.2"
+        default_model = "muse-ember-1.1"
     elif provider == "DeepSeek":
         api_key = args.deepseek_api_key or os.environ.get("DEEPSEEK_API_KEY")
         api_key_arg_name = "--deepseek-api-key"
         api_key_env_var = "DEEPSEEK_API_KEY"
-        default_model = "deepseek-v4-flash"
+        default_model = "deepseek-flash"
     elif provider == "Z.ai":
         api_key = args.zai_api_key or os.environ.get("ZAI_API_KEY")
         api_key_arg_name = "--zai-api-key"
         api_key_env_var = "ZAI_API_KEY"
-        default_model = "glm-5v-turbo"
+        default_model = "glm-5.4"
     elif provider == "Moonshot AI":
         api_key = args.moonshot_api_key or os.environ.get("MOONSHOT_API_KEY")
         api_key_arg_name = "--moonshot-api-key"
         api_key_env_var = "MOONSHOT_API_KEY"
-        default_model = "kimi-k2.6"
+        default_model = "kimi-k3.1-pro"
     elif provider == "Xiaomi MiMo":
         api_key = args.mimo_api_key or os.environ.get("MIMO_API_KEY")
         api_key_arg_name = "--mimo-api-key"
         api_key_env_var = "MIMO_API_KEY"
-        default_model = "mimo-v2.5"
+        default_model = "mimo-v2.6-pro"
     elif provider == "QwenCloud":
         api_key = (
             args.qwencloud_api_key
@@ -1098,7 +1153,7 @@ def main():
         )
         api_key_arg_name = "--qwencloud-api-key"
         api_key_env_var = "QWENCLOUD_API_KEY or QWEN_API_KEY"
-        default_model = "qwen3.8-max"
+        default_model = "qwen4-max"
     elif provider == "OpenCode":
         api_key = (
             args.opencode_api_key
@@ -1108,12 +1163,12 @@ def main():
         )
         api_key_arg_name = "--opencode-api-key"
         api_key_env_var = "OPENCODE_API_KEY"
-        default_model = "gpt-5.6-luna"
+        default_model = "deepseek-v4.1-flash"
     elif provider == "OpenRouter":
         api_key = args.openrouter_api_key or os.environ.get("OPENROUTER_API_KEY")
         api_key_arg_name = "--openrouter-api-key"
         api_key_env_var = "OPENROUTER_API_KEY"
-        default_model = "google/gemini-3.7-flash"
+        default_model = "google/gemini-4-neon"
     elif provider == "OpenAI-Compatible":
         compatible_url = args.openai_compatible_url
         api_key = args.openai_compatible_api_key or os.environ.get(
@@ -1188,6 +1243,7 @@ def main():
             use_otsu_threshold=use_otsu_config_val,
             roi_shrink_px=max(0, min(10, int(args.roi_shrink_px))),
             inpaint_colored_bubbles=args.inpaint_colored_bubbles,
+            text_segmentation=args.text_segmentation,
         ),
         translation=TranslationConfig(
             provider=provider,
@@ -1311,11 +1367,13 @@ def main():
             osb_min_side_pixels=args.osb_min_side_pixels,
             special_instructions=args.special_instructions,
             ocr_method=args.ocr_method,
+            enable_do_like_osb=args.enable_do_like_osb,
         ),
         rendering=RenderingConfig(
             font_dir=args.font_dir,
             max_font_size=args.max_font_size,
             min_font_size=args.min_font_size,
+            auto_font_size=args.auto_font_size,
             line_spacing_mult=args.line_spacing_mult,
             use_subpixel_rendering=args.use_subpixel_rendering,
             font_hinting=args.font_hinting,
@@ -1357,6 +1415,8 @@ def main():
             flux_upscale_small_crops=args.osb_flux_upscale_small_crops,
             flux_group_regions=args.osb_flux_group_regions,
             flux_residual_diff_threshold=args.osb_flux_residual_threshold,
+            flux_preserve_art=args.flux_preserve_art,
+            osb_recover_missed_text=args.osb_recover_missed_text,
             osb_confidence=args.osb_confidence,
             osb_text_free_only=args.osb_text_free_only,
             seed=args.osb_seed,

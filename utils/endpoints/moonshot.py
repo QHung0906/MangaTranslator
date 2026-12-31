@@ -6,7 +6,10 @@ import requests
 
 from utils.exceptions import TranslationError, ValidationError
 from utils.logging import log_message
-from utils.model_metadata import is_moonshot_k3_model
+from utils.model_metadata import (
+    clamp_moonshot_reasoning_effort,
+    is_moonshot_k3_model,
+)
 
 
 def call_moonshot_endpoint(
@@ -113,7 +116,11 @@ def call_moonshot_endpoint(
 
     reasoning_effort = generation_config.get("reasoning_effort")
     if reasoning_effort:
-        payload["reasoning_effort"] = reasoning_effort
+        payload["reasoning_effort"] = (
+            clamp_moonshot_reasoning_effort(model_name, reasoning_effort)
+            if is_moonshot_k3_model(model_name)
+            else reasoning_effort
+        )
 
     if is_moonshot_k3_model(model_name):
         payload.pop("temperature", None)

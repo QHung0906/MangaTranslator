@@ -6,6 +6,7 @@ import requests
 
 from utils.exceptions import TranslationError, ValidationError
 from utils.logging import log_message
+from utils.model_metadata import clamp_zai_reasoning_effort
 
 
 def call_zai_endpoint(
@@ -109,7 +110,9 @@ def call_zai_endpoint(
 
     reasoning_effort = generation_config.get("reasoning_effort")
     if reasoning_effort:
-        payload["reasoning_effort"] = reasoning_effort
+        payload["reasoning_effort"] = clamp_zai_reasoning_effort(
+            model_name, reasoning_effort
+        )
 
     # Handle web search
     if enable_web_search:

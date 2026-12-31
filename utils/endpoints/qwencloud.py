@@ -6,7 +6,11 @@ import requests
 
 from utils.exceptions import TranslationError, ValidationError
 from utils.logging import log_message
-from utils.model_metadata import supports_qwencloud_reasoning_effort
+from utils.model_metadata import (
+    clamp_qwencloud_reasoning_effort,
+    is_qwen4_model,
+    supports_qwencloud_reasoning_effort,
+)
 
 
 def call_qwencloud_endpoint(
@@ -119,7 +123,13 @@ def call_qwencloud_endpoint(
             payload["reasoning"] = {"effort": "none"}
         else:
             if reasoning_effort and reasoning_effort != "auto":
-                if reasoning_effort in ("xhigh", "max", "high"):
+                if supports_qwencloud_reasoning_effort(model_name):
+                    payload["reasoning"] = {
+                        "effort": clamp_qwencloud_reasoning_effort(
+                            model_name, reasoning_effort
+                        )
+                    }
+                elif reasoning_effort in ("xhigh", "max", "high"):
                     payload["reasoning"] = {"effort": "high"}
                 elif reasoning_effort in ("medium", "low", "minimal", "none"):
                     payload["reasoning"] = {"effort": reasoning_effort}
@@ -127,12 +137,19 @@ def call_qwencloud_endpoint(
                 payload["reasoning"] = {
                     "effort": (
                         "high"
-                        if supports_qwencloud_reasoning_effort(model_name)
+                        if is_qwen4_model(model_name)
+                        or supports_qwencloud_reasoning_effort(model_name)
                         else "medium"
                     )
                 }
     elif reasoning_effort:
-        if reasoning_effort == "none":
+        if supports_qwencloud_reasoning_effort(model_name):
+            payload["reasoning"] = {
+                "effort": clamp_qwencloud_reasoning_effort(
+                    model_name, reasoning_effort
+                )
+            }
+        elif reasoning_effort == "none":
             payload["reasoning"] = {"effort": "none"}
         elif reasoning_effort in ("xhigh", "max", "high"):
             payload["reasoning"] = {"effort": "high"}

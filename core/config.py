@@ -29,7 +29,8 @@ class CleaningConfig:
     use_otsu_threshold: bool = False
     auto_threshold: bool = True
     roi_shrink_px: int = 5
-    inpaint_colored_bubbles: bool = False
+    inpaint_colored_bubbles: bool = True
+    text_segmentation: bool = True
 
 
 _DEFAULT_TRANSLATION_PROVIDER = DEFAULT_LLM_PROVIDER
@@ -60,7 +61,7 @@ class TranslationConfig:
     omniroute_api_key: Optional[str] = ""
     ninerouter_url: str = "http://127.0.0.1:20807/v1"
     ninerouter_api_key: Optional[str] = ""
-    model_name: str = "gemini-3.7-flash"
+    model_name: str = "gemini-helium"
     provider_models: dict[str, Optional[str]] = field(default_factory=dict)
     temperature: float = float(_DEFAULT_SAMPLING["temperature"])
     top_p: float = float(_DEFAULT_SAMPLING["top_p"])
@@ -101,9 +102,11 @@ class TranslationConfig:
     special_instructions: Optional[str] = None
     ocr_method: str = "LLM"  # "LLM", "manga-ocr", or "paddleocr-vl-1.6"
     ocr_fallback_threshold: float = 0.30  # Fallback to manga-ocr when failed bubbles ratio exceeds this
+    ocr_correction: bool = True  # Contextual OCR error correction in two-step translation
     request_coordinator: Optional[Any] = None
     manual_json_translation: bool = False  # When True, export/import JSON file for manual translation editing
     manual_translation_text: str = ""  # Temporary in-memory translation editing content
+    enable_do_like_osb: bool = False  # Enable stylized bubble tag [Do_like_OSB] and bbox fallback
 
 
 @dataclass
@@ -111,8 +114,9 @@ class RenderingConfig:
     """Configuration for rendering translated text."""
 
     font_dir: str = "./fonts"
-    max_font_size: int = 16
+    max_font_size: int = 32
     min_font_size: int = 8
+    auto_font_size: bool = True
     line_spacing_mult: float = 1.0
     use_subpixel_rendering: bool = False
     font_hinting: str = "none"
@@ -120,9 +124,11 @@ class RenderingConfig:
     hyphenate_before_scaling: bool = True
     hyphen_penalty: float = 1000.0
     hyphenation_min_word_length: int = 8
+    hyphenation_language: str = ""
     badness_exponent: float = 3.0
     padding_pixels: float = 4.0
     outline_width: float = 0.0
+    outline_ratio: float = 0.0
     supersampling_factor: int = 4
     detach_trailing_punctuation: bool = True
     auto_vertical_text: bool = False
@@ -170,6 +176,7 @@ class OutsideTextConfig:
     osb_min_font_size: int = 10
     osb_use_ligatures: bool = False
     osb_outline_width: float = 3.0
+    osb_outline_ratio: float = 0.15
     osb_line_spacing: float = 1.0
     osb_padding_pixels: float = 4.0
     osb_auto_vertical_text: bool = False
@@ -186,6 +193,9 @@ class OutsideTextConfig:
     text_box_proximity_ratio: float = 0.02  # 2% of image dimension
     flux_guidance_scale: float = 2.5
     flux_prompt: str = "Remove all text."
+    flux_preserve_art: bool = True  # Composite edit-model/flux inpaints over glyphs only
+    osb_recover_missed_text: bool = False  # Add text the OSB model missed using text segmentation
+    osb_glyph_hue_min_share: float = 0.6
     osb_follow_tilt: bool = True
     osb_max_tilt_deg: float = 20.0
     osb_min_tilt_deg: float = 3.0

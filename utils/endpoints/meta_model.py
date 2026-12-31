@@ -6,7 +6,10 @@ import requests
 
 from utils.exceptions import TranslationError, ValidationError
 from utils.logging import log_message
-from utils.model_metadata import supports_meta_reasoning_effort
+from utils.model_metadata import (
+    clamp_meta_reasoning_effort,
+    supports_meta_reasoning_effort,
+)
 
 
 def call_meta_model_endpoint(
@@ -107,7 +110,9 @@ def call_meta_model_endpoint(
         and reasoning_effort not in ("auto", "none")
         and supports_meta_reasoning_effort(model_name)
     ):
-        payload["reasoning_effort"] = reasoning_effort
+        payload["reasoning_effort"] = clamp_meta_reasoning_effort(
+            model_name, reasoning_effort
+        )
 
     if enable_web_search:
         payload["tools"] = [{"type": "web_search"}]
