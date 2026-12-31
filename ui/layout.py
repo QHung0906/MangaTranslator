@@ -886,6 +886,49 @@ def create_layout(
                                 "Might improve translation quality."
                             ),
                         )
+                        from core.terminology import GLOSSARY_DIR as _GLOSSARY_DIR
+
+                        _saved_glossaries = (
+                            [
+                                str(p)
+                                for p in sorted(
+                                    _GLOSSARY_DIR.glob("*.txt"),
+                                    key=lambda p: p.stat().st_mtime,
+                                    reverse=True,
+                                )
+                            ]
+                            if _GLOSSARY_DIR.is_dir()
+                            else []
+                        )
+                        _saved_glossary_val = str(
+                            saved_settings.get("batch_glossary_file", "") or ""
+                        )
+                        if (
+                            _saved_glossary_val
+                            and _saved_glossary_val not in _saved_glossaries
+                        ):
+                            _saved_glossaries.insert(0, _saved_glossary_val)
+                        batch_terminology_memory = gr.Checkbox(
+                            label="Terminology Memory (Auto Glossary)",
+                            value=bool(
+                                saved_settings.get("batch_terminology_memory", True)
+                            ),
+                            info=(
+                                "Automatically extracts recurring names and terms "
+                                "(verified against OCR) into output/.glossary/ for "
+                                "consistent translations across pages and Batch Chat."
+                            ),
+                        )
+                        batch_glossary_file = gr.Dropdown(
+                            choices=[""] + _saved_glossaries,
+                            value=_saved_glossary_val,
+                            allow_custom_value=True,
+                            label="Glossary File (Optional)",
+                            info=(
+                                "Pick a saved glossary or paste a path to continue "
+                                "from an earlier chapter. Leave blank for a new file."
+                            ),
+                        )
                         batch_retry_failed_once = gr.Checkbox(
                             label="Retry Failed Images Once",
                             value=bool(
@@ -3117,6 +3160,8 @@ def create_layout(
             batch_retry_failed_once,
             batch_previous_context_image_count,
             batch_previous_context_text_count,
+            batch_terminology_memory,
+            batch_glossary_file,
             manual_json_translation,
             batch_chat_chunk_size,
             batch_chat_model_selector,
@@ -3272,6 +3317,8 @@ def create_layout(
             batch_retry_failed_once,
             batch_previous_context_image_count,
             batch_previous_context_text_count,
+            batch_terminology_memory,
+            batch_glossary_file,
         ]
 
         translate_inputs = [
@@ -3420,6 +3467,8 @@ def create_layout(
             batch_retry_failed_once,
             batch_previous_context_image_count,
             batch_previous_context_text_count,
+            batch_terminology_memory,
+            batch_glossary_file,
             manual_json_translation,
             batch_chat_chunk_size,
             outside_text_gist_sync_enabled,
@@ -3575,6 +3624,8 @@ def create_layout(
             batch_retry_failed_once,
             batch_previous_context_image_count,
             batch_previous_context_text_count,
+            batch_terminology_memory,
+            batch_glossary_file,
             manual_json_translation,
             batch_chat_chunk_size,
             outside_text_gist_sync_enabled,

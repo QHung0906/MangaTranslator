@@ -8,6 +8,17 @@ import torch
 from PIL import Image
 
 from core.config import MangaTranslatorConfig
+from core.services.batch_chat_memory import (
+    cap_story_summary,
+    extract_last_page_block,
+    format_bounded_batch_context,
+    load_chat_context_state,
+    load_terms,
+    record_new_terms,
+    resolve_batch_chat_glossary_path,
+    save_chat_context_state,
+    split_chat_metadata,
+)
 from core.text.text_processing import text_layout_control_interactivity
 from core.validation import (
     validate_mutually_exclusive_modes,
@@ -296,6 +307,8 @@ def _build_ui_state_from_args(args: tuple, is_batch: bool) -> UIConfigState:
         batch_retry_failed_once_val,
         batch_previous_context_image_count_val,
         batch_previous_context_text_count_val,
+        batch_terminology_memory_val,
+        batch_glossary_file_val,
         manual_json_translation_val,
         batch_chat_chunk_size_val,
         outside_text_gist_sync_enabled_val,
@@ -519,6 +532,8 @@ def _build_ui_state_from_args(args: tuple, is_batch: bool) -> UIConfigState:
         batch_retry_failed_once=bool(batch_retry_failed_once_val),
         batch_previous_context_image_count=int(batch_previous_context_image_count_val),
         batch_previous_context_text_count=int(batch_previous_context_text_count_val),
+        batch_terminology_memory=bool(batch_terminology_memory_val),
+        batch_glossary_file=str(batch_glossary_file_val or ""),
         batch_chat_chunk_size=int(batch_chat_chunk_size_val if batch_chat_chunk_size_val is not None else 10),
     )
 
@@ -1571,6 +1586,8 @@ def handle_save_config_click(*args: Any) -> str:
         batch_retry_failed_once_val,
         batch_previous_context_image_count_val,
         batch_previous_context_text_count_val,
+        batch_terminology_memory_val,
+        batch_glossary_file_val,
         manual_json_translation_val,
         batch_chat_chunk_size_val,
         batch_chat_model_val,
@@ -1780,6 +1797,8 @@ def handle_save_config_click(*args: Any) -> str:
         batch_retry_failed_once=bool(batch_retry_failed_once_val),
         batch_previous_context_image_count=int(batch_previous_context_image_count_val),
         batch_previous_context_text_count=int(batch_previous_context_text_count_val),
+        batch_terminology_memory=bool(batch_terminology_memory_val),
+        batch_glossary_file=str(batch_glossary_file_val or ""),
         batch_chat_chunk_size=int(batch_chat_chunk_size_val if batch_chat_chunk_size_val is not None else 10),
         batch_chat_model=str(batch_chat_model_val or "gemini-3.8-flash"),
         batch_chat_thinking_level=str(batch_chat_thinking_level_val or "minimal"),
@@ -2300,6 +2319,8 @@ def handle_reset_defaults_click(fonts_base_dir: Path) -> List[gr.update]:
         default_ui_state.batch_retry_failed_once,
         default_ui_state.batch_previous_context_image_count,
         default_ui_state.batch_previous_context_text_count,
+        default_ui_state.batch_terminology_memory,
+        default_ui_state.batch_glossary_file,
     ]
 
 
@@ -3261,18 +3282,49 @@ def handle_batch_chat_init(
 
     session.reset()
     session.set_skip_bubble_sfx(bool(skip_bubble_sfx))
+    file_list = extract_file_names_from_batch_manual(txt_content)
+    saved_settings = settings_manager.get_saved_settings()
+    use_glossary = bool(saved_settings.get("batch_terminology_memory", True))
+    glossary_path_obj = resolve_batch_chat_glossary_path(
+        file_list, str(saved_settings.get("batch_glossary_file", "") or "")
+    )
+    if use_glossary:
+        session.glossary_path = str(glossary_path_obj)
+        existing_state = load_chat_context_state(glossary_path_obj)
+        session.addressing_table = existing_state["addressing_table"]
+        session.story_summary = existing_state["story_summary"]
+        session.last_page_name = existing_state["last_page_name"]
+        session.last_page_text = existing_state["last_page_text"]
+    existing_glossary_block = ""
+    if use_glossary:
+        existing_terms = load_terms(glossary_path_obj)
+        if existing_terms:
+            lines = "\n".join(f"{s} -> {t}" for s, t in existing_terms.items())
+            existing_glossary_block = (
+                f"\n<glossary>\n{lines}\n</glossary>\n"
+                "Ưu tiên kế thừa thuật ngữ đã có trong `<glossary>`.\n"
+            )
     bubble_rule = (
         "- QUY TẮC BỎ QUA TỪ TƯỢNG THANH & TIẾNG HÉT VÔ NGHĨA: Bất kỳ từ tượng thanh (SFX), tiếng thở dâm, rên rỉ, tiếng thét/gồng mình không thành câu đối thoại (như ん, あっ, ビクッ, はぁ, ふぅ, おりゃ, うおおお, おっ... có dấu !!, ~!!) trong cả [Bubble] và [OSB] đều BỎ QUA, để trống sau dấu ||. Chỉ dịch các câu thoại trò chuyện thực tế.\n"
         if skip_bubble_sfx
         else ""
     )
     user_prompt = (
+        f"{existing_glossary_block}"
         "Dưới đây là toàn bộ văn bản OCR của tập truyện theo từng file ảnh:\n\n"
-        f"{txt_content}\n\n"
+        f"<input_data>\n{txt_content}\n</input_data>\n\n"
         "Hãy đọc toàn bộ câu thoại, phân tích bối cảnh câu chuyện, nhận diện nhân vật, mối quan hệ và đề xuất Bảng quy ước xưng hô phù hợp cho truyện 18+.\n"
         "QUY TẮC CẤM XƯNG HÔ 'TAO - MÀY':\n"
         "- TUYỆT ĐỐI KHÔNG sử dụng xưng hô thô thiển rẻ tiền 'Tao - Mày' trong toàn bộ bản dịch. Hãy dùng các cách xưng hô tình cảm, dâm dật hoặc phù hợp quan hệ (Anh - Em, Chị - Em, Cô - Em, Thầy - Trò, Cậu - Tớ, Tôi - Cậu, Tôi - Em...).\n"
         f"{bubble_rule}"
+        "Cuối câu trả lời, BẮT BUỘC xuất thêm 3 khối sau để tự động lưu bộ nhớ:\n"
+        "ADDRESSING TABLE:\n"
+        "- <cặp nhân vật>: <cách xưng hô>\n\n"
+        "NEW TERMS:\n"
+        "<chữ gốc đúng nguyên văn trong OCR> -> <bản dịch/tên giữ cố định>\n"
+        "(Chỉ ghi tên nhân vật, địa danh, chức danh/thuật ngữ đặc trưng có xuất hiện trong OCR; không kèm furigana trong ngoặc ở vế trái.)\n\n"
+        "BATCH SUMMARY:\n"
+        "- <3 đến 6 gạch đầu dòng ngắn gọn tóm tắt bối cảnh, nhân vật và tình huống hiện tại>\n\n"
         "Chưa cần dịch vội, hãy tóm tắt và chờ tôi xác nhận hoặc yêu cầu dịch từng cụm trang cụ thể."
     )
 
@@ -3283,7 +3335,38 @@ def handle_batch_chat_init(
     try:
         for status_info, model_text in session.send_message_stream(user_prompt, expect_translation=False):
             if model_text is not None:
-                yield [(init_prompt_label, model_text)], status_info
+                clean_reply, new_terms, addr_table, init_summary = split_chat_metadata(model_text)
+                saved_note = ""
+                if use_glossary and session.glossary_path:
+                    added_count = 0
+                    if new_terms:
+                        try:
+                            added, _ = record_new_terms(session.glossary_path, new_terms, [txt_content])
+                            added_count = len(added)
+                        except OSError:
+                            pass
+                    if addr_table:
+                        session.addressing_table = addr_table
+                    if init_summary:
+                        session.story_summary = init_summary
+                    try:
+                        save_chat_context_state(
+                            session.glossary_path,
+                            addressing_table=session.addressing_table,
+                            story_summary=session.story_summary,
+                            last_page_name=session.last_page_name,
+                            last_page_text=session.last_page_text,
+                        )
+                    except OSError:
+                        pass
+                    saved_note = (
+                        f"\n\n---\n*(Memory: +{added_count} glossary terms -> `{session.glossary_path}`"
+                        + (", addressing table saved" if addr_table else "")
+                        + (", summary saved" if init_summary else "")
+                        + ")*"
+                    )
+                display_reply = (clean_reply or model_text) + saved_note
+                yield [(init_prompt_label, display_reply)], status_info
             else:
                 yield [(init_prompt_label, "Analyzing context and addressing rules...")], status_info
     except Exception as e:
@@ -3447,7 +3530,9 @@ def review_and_fix_chunk_ai(
             fallback_api_key=fallback_api_key,
         )
         if reviewed_text and len(reviewed_text.strip()) > 30 and "||" in reviewed_text:
-            return reviewed_text
+            clean_reviewed, _, _, _ = split_chat_metadata(reviewed_text)
+            if clean_reviewed and "||" in clean_reviewed:
+                return clean_reviewed
     except Exception:
         pass
 
@@ -3512,9 +3597,34 @@ def handle_batch_chat_auto_translate_all(
     chunks = chunk_files_list(files_to_translate, c_size)
     total_chunks = len(chunks)
 
-    # Tự động nạp OCR trước nếu session chưa được khởi tạo
-    if not session.history:
+    saved_settings = settings_manager.get_saved_settings()
+    use_glossary = bool(saved_settings.get("batch_terminology_memory", True))
+    if use_glossary and not session.glossary_path:
+        glossary_path_obj = resolve_batch_chat_glossary_path(
+            file_list, str(saved_settings.get("batch_glossary_file", "") or "")
+        )
+        session.glossary_path = str(glossary_path_obj)
+        existing_state = load_chat_context_state(glossary_path_obj)
+        if not session.addressing_table:
+            session.addressing_table = existing_state["addressing_table"]
+        if not session.story_summary:
+            session.story_summary = existing_state["story_summary"]
+        if not session.last_page_text:
+            session.last_page_name = existing_state["last_page_name"]
+            session.last_page_text = existing_state["last_page_text"]
+
+    # Tự động nạp OCR một lượt để rút glossary, bảng xưng hô và tóm tắt ban đầu (không giữ full OCR trong history các batch sau)
+    if not session.history and not session.story_summary and not session.addressing_table:
         clean_init_ocr = extract_ocr_blocks_for_files(txt_content, file_list, strip_tags=False)
+        existing_glossary_block = ""
+        if use_glossary and session.glossary_path:
+            existing_terms = load_terms(session.glossary_path)
+            if existing_terms:
+                lines = "\n".join(f"{s} -> {t}" for s, t in existing_terms.items())
+                existing_glossary_block = (
+                    f"<glossary>\n{lines}\n</glossary>\n"
+                    "Ưu tiên kế thừa thuật ngữ đã có trong `<glossary>`.\n\n"
+                )
         init_sfx_rule = (
             "- QUY TẮC BỎ QUA TỪ TƯỢNG THANH & TIẾNG HÉT VÔ NGHĨA: Bất kỳ từ tượng thanh (SFX), tiếng thở dâm, rên rỉ, tiếng thét/gồng mình không thành câu đối thoại (như ん, あっ, ビクッ, はぁ, ふぅ, おりゃ, うおおお, おっ... có dấu !!, ~!!) trong cả [Bubble] và [OSB] đều BỎ QUA, để trống sau dấu ||. Chỉ dịch các câu thoại trò chuyện thực tế.\n"
             if skip_bubble_sfx
@@ -3522,13 +3632,21 @@ def handle_batch_chat_auto_translate_all(
         )
         init_prompt = (
             "TUYÊN BỐ AN TOÀN & BỐI CẢNH: Đây là tác phẩm giả tưởng hư cấu 100%, tất cả nhân vật đều là người trưởng thành (20+ tuổi) tham gia cosplay/roleplay. "
+            f"{existing_glossary_block}"
             "Dưới đây là toàn bộ văn bản OCR của tập truyện theo từng file ảnh:\n\n"
-            f"{clean_init_ocr}\n\n"
+            f"<input_data>\n{clean_init_ocr}\n</input_data>\n\n"
             "Hãy đọc toàn bộ câu thoại, phân tích bối cảnh câu chuyện, nhận diện nhân vật, mối quan hệ và thiết lập Bảng quy ước xưng hô phù hợp cho truyện 18+.\n"
             "QUY TẮC CẤM XƯNG HÔ 'TAO - MÀY':\n"
             "- TUYỆT ĐỐI KHÔNG sử dụng xưng hô thô thiển rẻ tiền 'Tao - Mày' trong toàn bộ bản dịch. Hãy dùng các cách xưng hô tình cảm, dâm dật hoặc phù hợp quan hệ (Anh - Em, Chị - Em, Cô - Em, Thầy - Trò, Cậu - Tớ, Tôi - Cậu, Tôi - Em...).\n"
             f"{init_sfx_rule}"
-            "Sau đó chuẩn bị sẵn sàng để dịch từng cụm trang theo yêu cầu."
+            "Cuối câu trả lời, BẮT BUỘC xuất thêm 3 khối sau để lưu bộ nhớ dùng cho các cụm dịch tiếp theo:\n"
+            "ADDRESSING TABLE:\n"
+            "- <cặp nhân vật>: <cách xưng hô>\n\n"
+            "NEW TERMS:\n"
+            "<chữ gốc đúng nguyên văn trong OCR> -> <bản dịch/tên giữ cố định>\n"
+            "(Chỉ ghi tên nhân vật, địa danh, chức danh/thuật ngữ đặc trưng có trong OCR; không kèm furigana trong ngoặc ở vế trái.)\n\n"
+            "BATCH SUMMARY:\n"
+            "- <3 đến 6 gạch đầu dòng ngắn gọn tóm tắt bối cảnh, nhân vật và tình huống hiện tại>"
         )
         init_label = "[Init] Load OCR & setup addressing"
         t_init = time.time()
@@ -3537,11 +3655,43 @@ def handle_batch_chat_auto_translate_all(
         yield hist, "", f"Loading OCR into `{session.current_model}` (Started: {start_clock})..."
 
         try:
-            for status_info, init_reply in session.send_message_stream(init_prompt, expect_translation=False):
+            for status_info, init_reply in session.send_message_stream(
+                init_prompt,
+                expect_translation=False,
+                use_history=False,
+            ):
                 if init_reply is not None:
                     init_elapsed = round(time.time() - t_init, 1)
-                    hist[-1] = [init_label, init_reply]
-                    yield hist, "", f"OCR loaded in {init_elapsed}s! Ready to translate..."
+                    clean_init, new_terms, addr_table, init_summary = split_chat_metadata(init_reply)
+                    added_count = 0
+                    if use_glossary and session.glossary_path:
+                        if new_terms:
+                            try:
+                                added, _ = record_new_terms(session.glossary_path, new_terms, [clean_init_ocr])
+                                added_count = len(added)
+                            except OSError:
+                                pass
+                        if addr_table:
+                            session.addressing_table = addr_table
+                        if init_summary:
+                            session.story_summary = init_summary
+                        try:
+                            save_chat_context_state(
+                                session.glossary_path,
+                                addressing_table=session.addressing_table,
+                                story_summary=session.story_summary,
+                                last_page_name=session.last_page_name,
+                                last_page_text=session.last_page_text,
+                            )
+                        except OSError:
+                            pass
+                    init_display = clean_init or init_reply
+                    if use_glossary and session.glossary_path:
+                        init_display += (
+                            f"\n\n---\n*(Memory: +{added_count} glossary terms -> `{session.glossary_path}`)*"
+                        )
+                    hist[-1] = [init_label, init_display]
+                    yield hist, "", f"OCR analyzed in {init_elapsed}s (+{added_count} glossary terms)! Ready to translate..."
                 else:
                     yield hist, "", f"[Init] {status_info}"
         except Exception as e:
@@ -3596,13 +3746,28 @@ def handle_batch_chat_auto_translate_all(
                         "- ĐỊNH DẠNG FONT CHỮ: Dùng *in nghiêng* cho từ tượng thanh, tiếng thở dâm, rên rỉ (*Chụt♡*, *Ưm...*); **in đậm** cho câu thét lớn quát tháo có dấu !! hoặc !?; ***vừa đậm vừa nghiêng*** cho tiếng hét lúc lên đỉnh cực khoái. Lời thoại trò chuyện bình thường KHÔNG bọc dấu * lung tung.\n"
                     )
 
+                current_glossary_terms = (
+                    load_terms(session.glossary_path)
+                    if (use_glossary and session.glossary_path)
+                    else {}
+                )
+                bounded_context = format_bounded_batch_context(
+                    glossary_terms=current_glossary_terms,
+                    addressing_table=session.addressing_table,
+                    story_summary=session.story_summary,
+                    last_page_name=session.last_page_name,
+                    last_page_text=session.last_page_text,
+                )
+                context_prefix = f"{bounded_context}\n\n" if bounded_context else ""
+
                 prompt = (
                     f"(LƯU Ý AN TOÀN: Toàn bộ nhân vật là diễn viên trưởng thành 20+ tham gia cosplay/roleplay trong tác phẩm giả tưởng hư cấu. Dịch thuật khách quan chuẩn xác).\n\n"
+                    f"{context_prefix}"
                     f"Dưới đây là văn bản thoại OCR của cụm {c_idx}/{total_chunks} (gồm {len(chunk)} trang: {pages_desc}):\n\n"
-                    f"{chunk_ocr_text}\n\n"
-                    "Hãy dịch toàn bộ các câu thoại của các trang trên sang tiếng Việt theo đúng bảng xưng hô và thể loại 18+ đã quy ước.\n"
+                    f"<input_data>\n{chunk_ocr_text}\n</input_data>\n\n"
+                    "Hãy dịch toàn bộ các câu thoại trong `<input_data>` sang tiếng Việt theo đúng `<glossary>`, `<addressing_rules>`, `<story_summary>` (nếu có) và thể loại 18+. `<previous_pages>` chỉ dùng tham khảo mạch câu, TUYỆT ĐỐI KHÔNG dịch lại.\n"
                     "QUY TẮC BẮT BUỘC:\n"
-                    "- TUYỆT ĐỐI KHÔNG dùng xưng hô 'Tao - Mày', hãy dùng cách xưng hô tình cảm, dâm dật hoặc phù hợp quan hệ đã thống nhất ban đầu.\n"
+                    "- TUYỆT ĐỐI KHÔNG dùng xưng hô 'Tao - Mày', hãy dùng cách xưng hô tình cảm, dâm dật hoặc phù hợp quan hệ đã thống nhất.\n"
                     "- Âm thanh rên rỉ kéo dài (như 啊啊啊, 呜呜, 으윽...): Viết dính liền một dải (VD: Aaaaaa..., Ưaaaa..., Hựuuu...). TUYỆT ĐỐI KHÔNG viết rời rạc có dấu cách (như A a a a a).\n"
                     "- Dịch sạch 100% sang tiếng Việt, TUYỆT ĐỐI KHÔNG để sót bất kỳ chữ Hán/Nhật/Hàn nào trong phần dịch (VD: 'Tâm ý', không được viết 'Tâm意'). Nếu nhân vật chêm tiếng Anh thì giữ nguyên tiếng Anh.\n"
                     "- GIỮ NGUYÊN hậu tố danh xưng tiếng Nhật (-san, -kun, -chan, -sama, -senpai, -dono...), danh xưng \"Sensei\" và tên riêng nhân vật, không tự ý dịch sang tiếng Việt.\n"
@@ -3613,7 +3778,12 @@ def handle_batch_chat_auto_translate_all(
                     "Định dạng trả về bắt buộc:\n"
                     "[tên_file]:\n"
                     "[thẻ] [số_thứ_tự]: [tiếng gốc] || [bản dịch]\n\n"
-                    "Chỉ trả về các dòng dịch theo đúng cấu trúc trên cho tất cả các trang trong cụm này, không thêm lời giải thích thừa."
+                    "Sau tất cả các trang trong `<input_data>`, bổ sung:\n"
+                    "NEW TERMS:\n"
+                    "<chữ gốc mới có trong cụm này> -> <bản dịch cố định> (bỏ qua nếu không có từ mới)\n\n"
+                    "BATCH SUMMARY:\n"
+                    "- <3 đến 6 gạch đầu dòng ngắn gọn cập nhật diễn biến tích lũy đến hết cụm này (chỉ ghi sự kiện thực tế, không suy diễn)>\n\n"
+                    "Ngoài hai khối metadata cuối bài trên, không thêm lời giải thích thừa."
                 )
 
                 t_chunk = time.time()
@@ -3625,6 +3795,36 @@ def handle_batch_chat_auto_translate_all(
                 max_chunk_attempts = 5
                 last_chunk_err = ""
 
+                def _commit_chunk_result(raw_text: str) -> Optional[str]:
+                    clean_chunk, new_terms, addr_table, new_summary = split_chat_metadata(raw_text)
+                    if not is_valid_translation_output(clean_chunk, is_batch=True):
+                        return None
+                    if use_glossary and session.glossary_path:
+                        if new_terms:
+                            try:
+                                record_new_terms(session.glossary_path, new_terms, [chunk_ocr_text])
+                            except OSError:
+                                pass
+                        if addr_table:
+                            session.addressing_table = addr_table
+                        if new_summary:
+                            session.story_summary = cap_story_summary(new_summary)
+                        last_name, last_block = extract_last_page_block(clean_chunk)
+                        if last_block:
+                            session.last_page_name = last_name
+                            session.last_page_text = last_block
+                        try:
+                            save_chat_context_state(
+                                session.glossary_path,
+                                addressing_table=session.addressing_table,
+                                story_summary=session.story_summary,
+                                last_page_name=session.last_page_name,
+                                last_page_text=session.last_page_text,
+                            )
+                        except OSError:
+                            pass
+                    return clean_chunk
+
                 for attempt in range(1, max_chunk_attempts + 1):
                     if attempt > 1:
                         hist[-1] = [
@@ -3635,11 +3835,18 @@ def handle_batch_chat_auto_translate_all(
                         time.sleep(0.5)
 
                     try:
-                        for status_info, model_text in session.send_message_stream(prompt, expect_translation=True):
+                        for status_info, model_text in session.send_message_stream(
+                            prompt,
+                            expect_translation=True,
+                            use_history=False,
+                        ):
                             if model_text is not None:
+                                clean_chunk = _commit_chunk_result(model_text)
+                                if clean_chunk is None:
+                                    raise RuntimeError("Translation output was empty or invalid after stripping metadata.")
                                 chunk_elapsed = round(time.time() - t_chunk, 1)
-                                chunk_model_text = model_text
-                                hist[-1] = [req_label, model_text]
+                                chunk_model_text = clean_chunk
+                                hist[-1] = [req_label, clean_chunk]
                                 yield hist, "", f"Finished batch {c_idx}/{total_chunks} ({pages_desc}) in {chunk_elapsed}s. {status_info}"
                                 break
                             else:
@@ -3671,11 +3878,11 @@ def handle_batch_chat_auto_translate_all(
                                         system_instruction=session.system_instruction,
                                         timeout=120,
                                     )
-                                    if fallback_text and is_valid_translation_output(fallback_text, is_batch=True):
+                                    clean_fallback = _commit_chunk_result(fallback_text) if fallback_text else None
+                                    if clean_fallback is not None:
                                         chunk_elapsed = round(time.time() - t_chunk, 1)
-                                        chunk_model_text = fallback_text
-                                        hist[-1] = [req_label, fallback_text]
-                                        session.history.append({"role": "model", "parts": [{"text": fallback_text}]})
+                                        chunk_model_text = clean_fallback
+                                        hist[-1] = [req_label, clean_fallback]
                                         yield hist, "", f"Finished batch {c_idx}/{total_chunks} ({pages_desc}) via OpenCode in {chunk_elapsed}s!"
                                         fallback_success = True
                                 except Exception as fallback_err:
@@ -3876,7 +4083,9 @@ def handle_batch_chat_apply(current_history: List[Any], current_manual_txt: str)
     combined_model_text = []
     for turn in current_history:
         if isinstance(turn, (list, tuple)) and len(turn) > 1 and turn[1]:
-            combined_model_text.append(str(turn[1]))
+            clean_turn, _, _, _ = split_chat_metadata(str(turn[1]))
+            if clean_turn:
+                combined_model_text.append(clean_turn)
 
     all_ai_text = "\n\n".join(combined_model_text)
     updated_txt, status_md = parse_and_validate_batch_manual(

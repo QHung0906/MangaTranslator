@@ -262,6 +262,8 @@ class UIConfigState:
     batch_retry_failed_once: bool = False
     batch_previous_context_image_count: int = 0
     batch_previous_context_text_count: int = 3
+    batch_terminology_memory: bool = True
+    batch_glossary_file: str = ""
     batch_chat_chunk_size: int = 10
     batch_chat_model: str = "gemini-3.8-flash"
     batch_chat_thinking_level: str = "minimal"
@@ -443,6 +445,8 @@ class UIConfigState:
                 else 0
             ),
             "batch_previous_context_text_count": self.batch_previous_context_text_count,
+            "batch_terminology_memory": bool(self.batch_terminology_memory),
+            "batch_glossary_file": str(self.batch_glossary_file or ""),
             "batch_chat_chunk_size": int(self.batch_chat_chunk_size),
             "batch_chat_model": str(self.batch_chat_model),
             "batch_chat_thinking_level": str(self.batch_chat_thinking_level),
@@ -891,6 +895,8 @@ class UIConfigState:
             batch_previous_context_text_count=int(
                 data.get("batch_previous_context_text_count", 3)
             ),
+            batch_terminology_memory=bool(data.get("batch_terminology_memory", True)),
+            batch_glossary_file=str(data.get("batch_glossary_file", "") or ""),
             batch_chat_chunk_size=int(
                 data.get("batch_chat_chunk_size", 10)
             ),
@@ -998,6 +1004,12 @@ def map_ui_to_backend_config(
         ),
         previous_context_text_count=(
             ui_state.batch_previous_context_text_count if is_batch else 0
+        ),
+        terminology_memory=is_batch and bool(ui_state.batch_terminology_memory),
+        terminology_memory_path=(
+            (ui_state.batch_glossary_file.strip().strip('"') or None)
+            if is_batch
+            else None
         ),
         osb_min_side_pixels=ui_state.llm_settings.osb_min_side_pixels,
         special_instructions=ui_state.llm_settings.special_instructions,
