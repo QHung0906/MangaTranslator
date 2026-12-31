@@ -20,10 +20,21 @@ STRIDE = 768
 REFERENCE_DILATION = 7
 MIN_DILATION = 2
 THRESHOLD = 0.5
-# Disable 2x upscaling (marks hair/hatching as text and doubles GPU load)
-UPSCALED_FACTOR = 1
-# Raised from 0.15 to prevent bridging confident glyphs to hair/hatching lines
-COMPOSITE_LOW_THRESHOLD = 0.38
+# LaMa masks and edit-model composites also take glyphs the model finds inside each
+# text box at twice its text scale. Hollow and outlined SFX that the reference scale
+# half-misses come out whole there, while outside text boxes that scale marks hair and
+# hatching
+UPSCALED_FACTOR = 2
+# Composites also take fainter glyph parts connected to confident ones: a missed
+# outline tail would survive the paste, while extra coverage only costs a little art
+COMPOSITE_LOW_THRESHOLD = 0.15
+# LaMa smears unmasked outline/shadow fragments back into the hole, so its glyph
+# masks also keep connected fainter strokes above this floor
+LAMA_LOW_THRESHOLD = 0.2
+# Tight OSB boxes often touch or clip a letter's white outline or JPEG ringing;
+# allowing edge glyphs to dilate up to 4 px past the box (at reference scale) clears
+# that halo without chewing into surrounding art away from the letters
+REFERENCE_LAMA_BOX_MARGIN = 4
 # Tone matching of edit-model redraws samples flat pixels (level range within the
 # window) where the redraw is within the tolerance of the original, and smooths the
 # offset over a scale in dilation radii
@@ -42,6 +53,10 @@ MIN_TEXT_AREA = 150
 # A letter, or a verified word, belongs to a detection when this share of its box
 # lies inside it
 VERIFIED_LETTER_OVERLAP = 0.5
+# Split a recovered GlyphGroup along disjoint detections only when the combined sub-box
+# area is at most this share of the single enclosing box (e.g. a sparse diagonal shout
+# wrapping artwork, never a straight word split into halves)
+SPARSE_GROUP_SPLIT_MAX_FILL = 0.60
 # Text covers at most 22% of a bubble's fill on 376 sample bubbles, and all of the
 # fill of an SFX letter detected as a bubble
 FILL_TEXT_MAX_SHARE = 0.5
@@ -61,6 +76,11 @@ def glyph_dilation_radius(size: tuple[int, int]) -> int:
     return max(
         MIN_DILATION, round(REFERENCE_DILATION * min(size) / REFERENCE_SHORT_SIDE)
     )
+
+
+def lama_box_margin(size: tuple[int, int]) -> int:
+    """Allowed glyph-dilation spillover past a tight OSB box, in page pixels."""
+    return max(1, round(REFERENCE_LAMA_BOX_MARGIN * min(size) / REFERENCE_SHORT_SIDE))
 
 
 def _area_scale(size: tuple[int, int]) -> float:
@@ -126,10 +146,7 @@ class UpscaledGlyphMap:
         self._counts = np.zeros((rows, cols), np.float32)
         self._done: set[tuple[int, int]] = set()
 
-    def box_probability(
-        self, box: Box, predict: Callable[[np.ndarray], np.ndarray]
-    ) -> np.ndarray:
-        """Probability inside `box` (x0, y0, x1, y1), at the page's resolution."""
+    def _box_bounds(self, box: Box) -> tuple[int, int, int, int, float, float]:
         x0, y0, x1, y1 = box
         width, height = self.size
         rows, cols = self._total.shape
@@ -139,12 +156,35 @@ class UpscaledGlyphMap:
         hi_x = min(cols, int(np.ceil((x1 - 0.5) * sx - 0.5)) + 2)
         lo_y = max(0, int(np.floor((y0 + 0.5) * sy - 0.5)) - 1)
         hi_y = min(rows, int(np.ceil((y1 - 0.5) * sy - 0.5)) + 2)
+        return lo_x, hi_x, lo_y, hi_y, sx, sy
+
+    def covers(self, box: Box) -> bool:
+        """Whether every 2x window intersecting `box` has already been computed."""
+        lo_x, hi_x, lo_y, hi_y, _, _ = self._box_bounds(box)
+        rows, cols = self._total.shape
+        return all(
+            (y, x) in self._done
+            for y in _window_starts(rows)
+            if y < hi_y and y + WINDOW > lo_y
+            for x in _window_starts(cols)
+            if x < hi_x and x + WINDOW > lo_x
+        )
+
+    def box_probability(
+        self, box: Box, predict: Callable[[np.ndarray], np.ndarray] | None = None
+    ) -> np.ndarray:
+        """Probability inside `box` (x0, y0, x1, y1), at the page's resolution."""
+        x0, y0, x1, y1 = box
+        rows, cols = self._total.shape
+        lo_x, hi_x, lo_y, hi_y, sx, sy = self._box_bounds(box)
         for y in _window_starts(rows):
             if y >= hi_y or y + WINDOW <= lo_y:
                 continue
             for x in _window_starts(cols):
                 if x >= hi_x or x + WINDOW <= lo_x or (y, x) in self._done:
                     continue
+                if predict is None:
+                    raise RuntimeError("Missing predictor for uncached 2x window")
                 raise_if_cancelled()
                 window = self._rgb[y : y + WINDOW, x : x + WINDOW]
                 h, w = window.shape[:2]
@@ -184,14 +224,17 @@ def refine_mask_to_glyphs(
     glyph_prob: np.ndarray,
     radius: int,
     low_threshold: float | None = None,
+    spill_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """Shrink each region of `box_mask` to its dilated glyphs.
 
     With `low_threshold`, faint glyph parts connected to confident ones count too.
-    A region where the model finds no text keeps its whole box, so text the model
-    misses is still erased.
+    With `spill_mask`, glyphs overlapping a region may dilate into `spill_mask` to
+    clear outlines clipped by a tight box. A region where the model finds no text
+    keeps its whole box, so text the model misses is still erased.
     """
     box_mask = np.asarray(box_mask, dtype=bool)
+    spill_bool = None if spill_mask is None else np.asarray(spill_mask, dtype=bool)
     img_h, img_w = box_mask.shape
     count, labels, stats, _ = cv2.connectedComponentsWithStats(
         box_mask.astype(np.uint8), connectivity=8
@@ -207,15 +250,26 @@ def refine_mask_to_glyphs(
         x1, y1 = min(img_w, x + w + radius), min(img_h, y + h + radius)
         region = labels[y0:y1, x0:x1] == label
         glyphs = _glyph_pixels(glyph_prob[y0:y1, x0:x1], low_threshold)
-        # Keep only glyph components anchored inside the region so stray outside marks
-        # cannot dilate across the box boundary (Koharu measure.rs near check)
-        g_count, g_labels = cv2.connectedComponents(glyphs.astype(np.uint8), connectivity=8)
-        if g_count > 1:
-            anchored = np.unique(g_labels[glyphs & region])
-            anchored = anchored[anchored != 0]
-            glyphs = np.isin(g_labels, anchored)
-        glyphs = cv2.dilate(glyphs.astype(np.uint8), kernel).astype(bool) & region
-        refined[y0:y1, x0:x1] |= glyphs if glyphs.any() else region
+        if spill_bool is not None:
+            _, cc = cv2.connectedComponents(glyphs.astype(np.uint8), connectivity=8)
+            hit = np.unique(cc[glyphs & region])
+            hit = hit[hit > 0]
+            if hit.size == 0:
+                refined[y0:y1, x0:x1] |= region
+                continue
+            selected = np.isin(cc, hit).astype(np.uint8)
+            clip = region | spill_bool[y0:y1, x0:x1]
+            refined[y0:y1, x0:x1] |= cv2.dilate(selected, kernel).astype(bool) & clip
+        else:
+            # Keep only glyph components anchored inside the region so stray outside marks
+            # cannot dilate across the box boundary (Koharu measure.rs near check)
+            g_count, g_labels = cv2.connectedComponents(glyphs.astype(np.uint8), connectivity=8)
+            if g_count > 1:
+                anchored = np.unique(g_labels[glyphs & region])
+                anchored = anchored[anchored != 0]
+                glyphs = np.isin(g_labels, anchored)
+            glyphs = cv2.dilate(glyphs.astype(np.uint8), kernel).astype(bool) & region
+            refined[y0:y1, x0:x1] |= glyphs if glyphs.any() else region
     return refined
 
 
@@ -225,6 +279,8 @@ def refine_box_mask_to_glyphs(
     box: Box,
     box_prob: np.ndarray,
     radius: int,
+    low_threshold: float | None = None,
+    spill_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """refine_mask_to_glyphs for a mask inside `box`, where `box_prob` (another pass's
     probability over the box) raises the page map. `glyph_prob` is not changed."""
@@ -236,11 +292,92 @@ def refine_box_mask_to_glyphs(
     prob = glyph_prob[cy0:cy1, cx0:cx1].copy()
     inside = prob[y0 - cy0 : y1 - cy0, x0 - cx0 : x1 - cx0]
     np.maximum(inside, box_prob, out=inside)
+    spill_crop = None if spill_mask is None else spill_mask[cy0:cy1, cx0:cx1]
     refined = np.zeros_like(box_mask, dtype=bool)
     refined[cy0:cy1, cx0:cx1] = refine_mask_to_glyphs(
-        box_mask[cy0:cy1, cx0:cx1], prob, radius
+        box_mask[cy0:cy1, cx0:cx1],
+        prob,
+        radius,
+        low_threshold=low_threshold,
+        spill_mask=spill_crop,
     )
     return refined
+
+
+_HALO_INNER_WHITE_MIN = 0.70
+_HALO_OUTER_WHITE_MAX = 0.60
+_HALO_MIN_LUM_DROP = 25.0
+_HALO_PURE_LUM = 232
+_HALO_PURE_CHROMA = 22
+_HALO_NEAR_LUM = 218
+_HALO_NEAR_CHROMA = 28
+
+
+def expand_mask_through_white_halo(
+    image_rgb: np.ndarray,
+    mask: np.ndarray,
+    radius: int,
+) -> np.ndarray:
+    """Expand each component of `mask` through an unmasked thick white text outline."""
+    m = np.asarray(mask, dtype=bool)
+    if not m.any():
+        return m.copy()
+
+    r_ch = image_rgb[..., 0].astype(np.int16)
+    g_ch = image_rgb[..., 1].astype(np.int16)
+    b_ch = image_rgb[..., 2].astype(np.int16)
+    lum = 0.299 * r_ch + 0.587 * g_ch + 0.114 * b_ch
+    chroma = np.maximum(np.maximum(r_ch, g_ch), b_ch) - np.minimum(
+        np.minimum(r_ch, g_ch), b_ch
+    )
+    is_white = (lum >= _HALO_PURE_LUM) & (chroma <= _HALO_PURE_CHROMA)
+    near_white = (lum >= _HALO_NEAR_LUM) & (chroma <= _HALO_NEAR_CHROMA)
+
+    max_extra = max(6, radius)
+    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    k_outer_in = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * max_extra + 1, 2 * max_extra + 1)
+    )
+    k_outer_out = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * (max_extra + radius) + 1, 2 * (max_extra + radius) + 1)
+    )
+    aa_r = max(2, min(4, radius // 5))
+    k_aa = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * aa_r + 1, 2 * aa_r + 1))
+
+    n_cc, labels = cv2.connectedComponents(m.astype(np.uint8), connectivity=8)
+    out = m.copy()
+    for cid in range(1, n_cc):
+        comp = labels == cid
+        if comp.sum() < 40:
+            continue
+        c_u8 = comp.astype(np.uint8)
+        inner_ring = (cv2.dilate(c_u8, k3) > 0) & (~m)
+        if inner_ring.sum() < 20:
+            continue
+        outer_band = (
+            (cv2.dilate(c_u8, k_outer_out) > 0)
+            & (cv2.dilate(c_u8, k_outer_in) == 0)
+            & (~m)
+        )
+        if outer_band.sum() < 30:
+            continue
+        if (
+            float(is_white[inner_ring].mean()) < _HALO_INNER_WHITE_MIN
+            or float(is_white[outer_band].mean()) > _HALO_OUTER_WHITE_MAX
+            or float(np.median(lum[inner_ring])) - float(np.median(lum[outer_band]))
+            < _HALO_MIN_LUM_DROP
+        ):
+            continue
+        reach = (cv2.dilate(c_u8, k_outer_in) > 0) & (~comp)
+        cand = near_white & reach
+        if not cand.any():
+            continue
+        _, hcc = cv2.connectedComponents((cand | comp).astype(np.uint8), connectivity=8)
+        seeds = np.unique(hcc[comp])
+        seeds = seeds[seeds > 0]
+        absorbed = np.isin(hcc, seeds)
+        out |= cv2.dilate(absorbed.astype(np.uint8), k_aa) > 0
+    return out
 
 
 def glyphs_missed_by_fill(
@@ -248,21 +385,26 @@ def glyphs_missed_by_fill(
     region: np.ndarray,
     filled: np.ndarray,
     size: tuple[int, int],
+    measure_region: np.ndarray | None = None,
 ) -> np.ndarray:
     """Dilated letters inside `region` that `filled` leaves partly uncovered, clipped
-    to `region`, on a crop of a (width, height) page.
-
-    Bubble fills skip letters that touch the outline, since those don't enclose paper.
-    Letters the fill covers are left out, so it doesn't grow around them. A fill that
-    is mostly text is the inside of a hollow letter detected as a bubble, so it gets
-    nothing.
-    """
-    glyphs = (prob > THRESHOLD) & region
-    if (glyphs & filled).sum() > FILL_TEXT_MAX_SHARE * filled.sum():
+    to `region`, on a crop of a (width, height) page."""
+    above = prob > THRESHOLD
+    glyphs_in_region = above & region
+    if (glyphs_in_region & filled).sum() > FILL_TEXT_MAX_SHARE * filled.sum():
         return np.zeros_like(region, dtype=bool)
-    count, labels = cv2.connectedComponents(glyphs.astype(np.uint8), connectivity=8)
-    uncovered = np.bincount(labels[glyphs & ~filled], minlength=count)
-    keep = uncovered >= MIN_LETTER_AREA * _area_scale(size)
+    scope = region if measure_region is None else (region | measure_region)
+    measured_glyphs = above & scope
+    count, labels = cv2.connectedComponents(
+        measured_glyphs.astype(np.uint8), connectivity=8
+    )
+    uncovered = np.bincount(labels[measured_glyphs & ~filled], minlength=count)
+    uncovered_in_region = np.bincount(
+        labels[glyphs_in_region & ~filled], minlength=count
+    )
+    keep = (uncovered >= MIN_LETTER_AREA * _area_scale(size)) & (
+        uncovered_in_region > 0
+    )
     keep[0] = False
     if not keep.any():
         return np.zeros_like(region, dtype=bool)
@@ -270,7 +412,8 @@ def glyphs_missed_by_fill(
     kernel = cv2.getStructuringElement(
         cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1)
     )
-    return cv2.dilate(keep[labels].astype(np.uint8), kernel).astype(bool) & region
+    kept_in_region = keep[labels] & region
+    return cv2.dilate(kept_in_region.astype(np.uint8), kernel).astype(bool) & region
 
 
 def art_in_fill(
@@ -349,28 +492,45 @@ def composite_glyphs(
     box_mask: np.ndarray,
     glyph_prob: np.ndarray,
     radius: int,
+    box_probability: Callable[[Box], np.ndarray | None] | None = None,
 ) -> np.ndarray:
     """Paste the inpainted `after` over `before` only on each box region's glyphs.
 
     Inside a region, art away from the dilated glyphs keeps its original pixels. The
     glyph edge fades back to the original over half the dilation, and the redraw is
-    tone-matched to the original art it replaces. A region where the model finds no
-    text takes `after` across its whole box, as before glyph masks.
+    tone-matched to the original art it replaces. When `box_probability` is given, it
+    raises `glyph_prob` inside each connected region's bounding box without mutating
+    `glyph_prob`. A region where the model finds no text takes `after` across its whole
+    box, as before glyph masks.
     """
     box_mask = np.asarray(box_mask, dtype=bool)
-    refined = refine_mask_to_glyphs(
-        box_mask, glyph_prob, radius, COMPOSITE_LOW_THRESHOLD
-    )
+    img_h, img_w = box_mask.shape
     out = before.copy()
     count, labels, stats, _ = cv2.connectedComponentsWithStats(
         box_mask.astype(np.uint8), connectivity=8
+    )
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1)
     )
     feather = max(1, radius // 2)
     for label in range(1, count):
         x, y, w, h = stats[label, :4]
         crop = (slice(y, y + h), slice(x, x + w))
         region = labels[crop] == label
-        glyphs = refined[crop] & region
+        x0, y0 = max(0, x - radius), max(0, y - radius)
+        x1, y1 = min(img_w, x + w + radius), min(img_h, y + h + radius)
+        prob_crop = glyph_prob[y0:y1, x0:x1]
+        if box_probability is not None:
+            box_prob = box_probability((int(x), int(y), int(x + w), int(y + h)))
+            if box_prob is not None:
+                prob_crop = prob_crop.copy()
+                inside = prob_crop[y - y0 : y + h - y0, x - x0 : x + w - x0]
+                np.maximum(inside, box_prob, out=inside)
+        glyphs_ext = _glyph_pixels(prob_crop, COMPOSITE_LOW_THRESHOLD)
+        glyphs_ext = cv2.dilate(glyphs_ext.astype(np.uint8), kernel).astype(bool)
+        glyphs = glyphs_ext[y - y0 : y + h - y0, x - x0 : x + w - x0] & region
+        if not glyphs.any():
+            glyphs = region
         if (glyphs == region).all():
             alpha = region.astype(np.float32)
             redraw = after[crop].astype(np.float32)
@@ -484,6 +644,29 @@ def verified_glyph_box(group: GlyphGroup, detections: list) -> Box | None:
         if any(_overlap_share(box, d) > VERIFIED_LETTER_OVERLAP for d in detections)
     ]
     return _bounds(kept) if kept else None
+
+
+def verified_glyph_boxes(group: GlyphGroup, detections: list) -> list[Box]:
+    """Bounds of the group's confirmed letters, split along disjoint detections when
+    one enclosing box would wrap mostly empty art (e.g. a curved/diagonal shout).
+    """
+    kept = [
+        box
+        for box in group.components
+        if any(_overlap_share(box, d) > VERIFIED_LETTER_OVERLAP for d in detections)
+    ]
+    if not kept:
+        return []
+    outer = _bounds(kept)
+    clusters = texts_sharing_detections(kept, detections)
+    if len(clusters) < 2:
+        return [outer]
+    sub_boxes = [_bounds([kept[i] for i in cluster]) for cluster in clusters]
+    outer_area = max(1, (outer[2] - outer[0]) * (outer[3] - outer[1]))
+    sub_area = sum((b[2] - b[0]) * (b[3] - b[1]) for b in sub_boxes)
+    if sub_area > SPARSE_GROUP_SPLIT_MAX_FILL * outer_area:
+        return [outer]
+    return sub_boxes
 
 
 def texts_sharing_detections(boxes: list[Box], detections: list) -> list[list[int]]:
